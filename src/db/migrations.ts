@@ -44,6 +44,7 @@ import {
 } from "./data-versions.js";
 import type { Database } from "./driver.js";
 import { projectToolResultFields } from "./hook-result-fields.js";
+import { mergeSessionModels } from "./session-models.js";
 import {
   buildMessageSyncId,
   buildScannerEventSyncId,
@@ -239,6 +240,253 @@ function ensureUserConfigSnapshotTargetIndex(db: Database): void {
     ["device_name", "target", "content_hash"],
     "CREATE INDEX IF NOT EXISTS idx_user_config_device_target_hash ON user_config_snapshots(device_name, target, content_hash)",
   );
+}
+
+function backfillScannerSessionModels(db: Database): void {
+  if (!tableHasColumn(db, "sessions", "session_id")) return;
+  if (!tableHasColumn(db, "sessions", "models")) return;
+  if (!tableHasColumn(db, "scanner_turns", "session_id")) return;
+  if (!tableHasColumn(db, "scanner_turns", "model")) return;
+
+  const hasSessionModel = tableHasColumn(db, "sessions", "model");
+  const hasSyncSeq = tableHasColumn(db, "sessions", "sync_seq");
+  const orderColumns = ["turn_index", "timestamp_ms", "id"].filter((column) =>
+    tableHasColumn(db, "scanner_turns", column),
+  );
+  const orderSql = orderColumns.map((column) => `st.${column} ASC`).join(", ");
+  const rows = db
+    .prepare(
+      `SELECT st.session_id, st.model AS scanner_model,
+              s.models AS existing_models,
+              ${hasSessionModel ? "s.model" : "NULL"} AS existing_model
+         FROM scanner_turns st
+         JOIN sessions s ON s.session_id = st.session_id
+        WHERE st.model IS NOT NULL
+          AND TRIM(st.model) != ''
+        ORDER BY st.session_id ASC${orderSql ? `, ${orderSql}` : ""}`,
+    )
+    .all() as Array<{
+    session_id: string;
+    scanner_model: string;
+    existing_models: string | null;
+    existing_model: string | null;
+  }>;
+
+  const update = db.prepare(
+    hasSyncSeq
+      ? `UPDATE sessions
+           SET models = ?, sync_seq = COALESCE(sync_seq, 0) + 1
+         WHERE session_id = ? AND models IS NOT ?`
+      : "UPDATE sessions SET models = ? WHERE session_id = ? AND models IS NOT ?",
+  );
+
+  let currentSessionId: string | null = null;
+  let existingModels: string | null = null;
+  let existingModel: string | null = null;
+  let scannerModels: string[] = [];
+  const flush = () => {
+    if (currentSessionId == null) return;
+    const merged = mergeSessionModels(scannerModels, [
+      existingModels,
+      existingModel,
+    ]);
+    update.run(merged, currentSessionId, merged);
+  };
+
+  for (const row of rows) {
+    if (row.session_id !== currentSessionId) {
+      flush();
+      currentSessionId = row.session_id;
+      existingModels = row.existing_models;
+      existingModel = row.existing_model;
+      scannerModels = [];
+    }
+    scannerModels.push(row.scanner_model);
+  }
+  flush();
+}
+
+const CONFIG_SNAPSHOT_TARGETS = ["claude", "codex", "pi"] as const;
+const HOOK_EVENT_TARGETS = [
+  "claude",
+  "codex",
+  "gemini",
+  "pi",
+  "hermes",
+  "openclaw",
+  "claude-desktop",
+  "openai",
+  "moonshot",
+  "anthropic",
+  "google",
+  "unknown",
+] as const;
+
+function hasColumns(db: Database, table: string, columns: string[]): boolean {
+  return columns.every((column) => tableHasColumn(db, table, column));
+}
+
+function repairShiftedUserConfigSnapshots(db: Database): void {
+  const columns = [
+    "target",
+    "snapshot_at_ms",
+    "content_hash",
+    "permissions",
+    "enabled_plugins",
+    "hooks",
+    "commands",
+    "rules",
+    "skills",
+    "plugin_hooks",
+    "panopticon_allowed",
+    "panopticon_approvals",
+    "memory_files",
+  ];
+  if (!hasColumns(db, "user_config_snapshots", columns)) return;
+
+  const targetPlaceholders = CONFIG_SNAPSHOT_TARGETS.map(() => "?").join(", ");
+  const shiftedWhere = `CAST(target AS TEXT) != ''
+        AND CAST(target AS TEXT) GLOB '[0-9]*'
+        AND CAST(target AS TEXT) NOT GLOB '*[^0-9]*'
+        AND LENGTH(CAST(snapshot_at_ms AS TEXT)) = 64
+        AND LOWER(CAST(snapshot_at_ms AS TEXT)) NOT GLOB '*[^0-9a-f]*'
+        AND memory_files IN (${targetPlaceholders})`;
+  const firstAffectedId = tableHasColumn(db, "user_config_snapshots", "id")
+    ? (
+        db
+          .prepare(
+            `SELECT MIN(id) AS first_id
+               FROM user_config_snapshots
+              WHERE ${shiftedWhere}`,
+          )
+          .get(...CONFIG_SNAPSHOT_TARGETS) as
+          | { first_id: number | null }
+          | undefined
+      )?.first_id
+    : null;
+  const repaired = db
+    .prepare(
+      `UPDATE user_config_snapshots
+        SET target = memory_files,
+            snapshot_at_ms = CAST(target AS INTEGER),
+            content_hash = CAST(snapshot_at_ms AS TEXT),
+            permissions = content_hash,
+            enabled_plugins = permissions,
+            hooks = enabled_plugins,
+            commands = hooks,
+            rules = commands,
+            skills = rules,
+            plugin_hooks = skills,
+            panopticon_allowed = plugin_hooks,
+            panopticon_approvals = panopticon_allowed,
+            memory_files = panopticon_approvals
+      WHERE ${shiftedWhere}`,
+    )
+    .run(...CONFIG_SNAPSHOT_TARGETS);
+
+  if (
+    repaired.changes === 0 ||
+    firstAffectedId == null ||
+    !hasColumns(db, "watermarks", ["key", "value"])
+  ) {
+    return;
+  }
+
+  const prefix = "user_config_snapshots:";
+  db.prepare(
+    `UPDATE watermarks
+        SET value = MIN(value, ?)
+      WHERE SUBSTR(key, 1, ?) = ?`,
+  ).run(Math.max(0, firstAffectedId - 1), prefix.length, prefix);
+}
+
+function repairShiftedHookEvents(db: Database): void {
+  const columns = [
+    "tool_result_stdout",
+    "tool_result_stderr",
+    "tool_result_interrupted",
+    "tool_result_exit_code",
+    "tool_result_status",
+    "tool_result_is_error",
+    "tool_result_error",
+    "target",
+    "sync_id",
+  ];
+  if (!hasColumns(db, "hook_events", columns)) return;
+
+  const targetPlaceholders = HOOK_EVENT_TARGETS.map(() => "?").join(", ");
+  const shiftedWhere = `tool_result_stdout IN (${targetPlaceholders})
+        AND LENGTH(CAST(tool_result_stderr AS TEXT)) = 16
+        AND LOWER(CAST(tool_result_stderr AS TEXT)) NOT GLOB '*[^0-9a-f]*'
+        -- Positional copying moved the old interrupted and is_error booleans
+        -- into the current status and target columns, respectively.
+        AND (
+          tool_result_status IS NULL
+          OR CAST(tool_result_status AS TEXT) IN ('0', '1', '0.0', '1.0')
+        )
+        AND (
+          target IS NULL
+          OR CAST(target AS TEXT) IN ('0', '1', '0.0', '1.0')
+        )
+        AND (
+          sync_id IS NULL
+          OR LENGTH(CAST(sync_id AS TEXT)) != 16
+          OR LOWER(CAST(sync_id AS TEXT)) GLOB '*[^0-9a-f]*'
+        )`;
+  const affectedSessions = hasColumns(db, "hook_events", ["id", "session_id"])
+    ? (db
+        .prepare(
+          `SELECT session_id, MIN(id) AS first_id
+             FROM hook_events
+            WHERE ${shiftedWhere}
+            GROUP BY session_id`,
+        )
+        .all(...HOOK_EVENT_TARGETS) as Array<{
+        session_id: string;
+        first_id: number;
+      }>)
+    : [];
+  const repaired = db
+    .prepare(
+      `UPDATE hook_events
+        SET tool_result_stdout = tool_result_interrupted,
+            tool_result_stderr = tool_result_exit_code,
+            tool_result_interrupted = tool_result_status,
+            tool_result_exit_code = tool_result_is_error,
+            tool_result_status = tool_result_error,
+            tool_result_is_error = target,
+            tool_result_error = sync_id,
+            target = tool_result_stdout,
+            sync_id = tool_result_stderr
+      WHERE ${shiftedWhere}`,
+    )
+    .run(...HOOK_EVENT_TARGETS);
+
+  if (
+    repaired.changes === 0 ||
+    affectedSessions.length === 0 ||
+    !hasColumns(db, "target_session_sync", [
+      "session_id",
+      "sync_seq",
+      "synced_seq",
+      "wm_hook_events",
+    ])
+  ) {
+    return;
+  }
+
+  const rewind = db.prepare(
+    `UPDATE target_session_sync
+        SET wm_hook_events = MIN(COALESCE(wm_hook_events, 0), ?),
+            synced_seq = MIN(
+              COALESCE(synced_seq, 0),
+              COALESCE(sync_seq, 0) - 1
+            )
+      WHERE session_id = ?`,
+  );
+  for (const affected of affectedSessions) {
+    rewind.run(Math.max(0, affected.first_id - 1), affected.session_id);
+  }
 }
 
 function ensureEvidenceRefSchema(db: Database): void {
@@ -1559,6 +1807,34 @@ export const MIGRATIONS: Migration[] = [
       if (!tableExists(db, "hook_events")) return;
       if (!tableHasColumn(db, "hook_events", "tool_result_stdout")) return;
       backfillHookToolResultRawFields(db, { clearMissing: true });
+    },
+  },
+  {
+    id: 29,
+    name: "add_parser_state_to_scanner_file_watermarks",
+    up: (db) => {
+      if (!tableExists(db, "scanner_file_watermarks")) return;
+      addColumnIfMissing(
+        db,
+        "scanner_file_watermarks",
+        "parser_state",
+        "parser_state TEXT",
+      );
+    },
+  },
+  {
+    id: 30,
+    name: "backfill_scanner_session_models",
+    up: (db) => {
+      backfillScannerSessionModels(db);
+    },
+  },
+  {
+    id: 31,
+    name: "repair_reparse_column_order_shifts",
+    up: (db) => {
+      repairShiftedUserConfigSnapshots(db);
+      repairShiftedHookEvents(db);
     },
   },
 ];

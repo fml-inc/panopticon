@@ -75,6 +75,7 @@ import { outcomesForIntent, searchIntent } from "../intent/query.js";
 import { createDirectPanopticonService } from "../service/direct.js";
 import { SESSION_SUMMARY_SEARCH_CORPUS } from "../session_summaries/search-index.js";
 import {
+  copyTableUsingCommonColumns,
   rebuildDerivedStateFromRaw,
   reparseAll,
   rewindTargetSessionSyncForScannerReparse,
@@ -926,7 +927,342 @@ describe("rewindTargetSessionSyncForScannerReparse", () => {
   });
 });
 
+describe("copyTableUsingCommonColumns", () => {
+  it("preserves values by name from reordered legacy tables", () => {
+    const db = getDb();
+    const legacyPath = `${config.dbPath}-legacy-copy`;
+    fs.rmSync(legacyPath, { force: true });
+    const legacy = new Database(legacyPath);
+    legacy.exec(`
+      CREATE TABLE user_config_snapshots (
+        id INTEGER PRIMARY KEY,
+        device_name TEXT NOT NULL,
+        snapshot_at_ms INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        permissions JSON NOT NULL,
+        enabled_plugins JSON NOT NULL,
+        hooks JSON NOT NULL,
+        commands JSON NOT NULL,
+        rules JSON NOT NULL,
+        skills JSON NOT NULL,
+        plugin_hooks JSON NOT NULL,
+        panopticon_allowed JSON NOT NULL,
+        panopticon_approvals JSON NOT NULL,
+        memory_files JSON NOT NULL,
+        target TEXT NOT NULL
+      );
+      CREATE TABLE hook_events (
+        id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        payload BLOB NOT NULL,
+        target TEXT,
+        sync_id TEXT,
+        tool_result_stdout TEXT,
+        tool_result_stderr TEXT,
+        tool_result_interrupted INTEGER,
+        tool_result_exit_code INTEGER,
+        tool_result_status TEXT,
+        tool_result_is_error INTEGER,
+        tool_result_error TEXT
+      );
+      CREATE TABLE sessions (
+        first_prompt TEXT,
+        has_scanner INTEGER,
+        session_id TEXT PRIMARY KEY,
+        target TEXT
+      );
+      CREATE TABLE session_repositories (
+        repository TEXT NOT NULL,
+        branch TEXT,
+        session_id TEXT NOT NULL,
+        first_seen_ms INTEGER NOT NULL,
+        UNIQUE(session_id, repository)
+      );
+      CREATE TABLE session_cwds (
+        cwd TEXT NOT NULL,
+        first_seen_ms INTEGER NOT NULL,
+        session_id TEXT NOT NULL,
+        UNIQUE(session_id, cwd)
+      );
+    `);
+    legacy
+      .prepare(
+        `INSERT INTO user_config_snapshots
+           (id, device_name, snapshot_at_ms, content_hash, permissions,
+            enabled_plugins, hooks, commands, rules, skills, plugin_hooks,
+            panopticon_allowed, panopticon_approvals, memory_files, target)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        1,
+        "legacy-device",
+        1_789_100_000_000,
+        "a".repeat(64),
+        '{"allow":["Read"]}',
+        "[]",
+        "[]",
+        "[]",
+        "[]",
+        "[]",
+        "[]",
+        "null",
+        "null",
+        '{"project":{"MEMORY.md":"notes"}}',
+        "codex",
+      );
+    legacy
+      .prepare(
+        `INSERT INTO hook_events
+           (id, session_id, event_type, timestamp_ms, payload, target, sync_id,
+            tool_result_stdout, tool_result_stderr, tool_result_interrupted,
+            tool_result_exit_code, tool_result_status, tool_result_is_error,
+            tool_result_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        1,
+        "legacy-session",
+        "PostToolUse",
+        1_789_100_000_001,
+        Buffer.from("payload"),
+        "codex",
+        "0123456789abcdef",
+        "stdout",
+        "stderr",
+        1,
+        17,
+        "complete",
+        0,
+        "error text",
+      );
+    legacy
+      .prepare(
+        "INSERT INTO sessions (first_prompt, has_scanner, session_id, target) VALUES (?, ?, ?, ?)",
+      )
+      .run("legacy prompt", 0, "legacy-session", "codex");
+    legacy
+      .prepare(
+        `INSERT INTO session_repositories
+           (repository, branch, session_id, first_seen_ms)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run("fml-inc/panopticon", "main", "legacy-session", 100);
+    legacy
+      .prepare(
+        "INSERT INTO session_cwds (cwd, first_seen_ms, session_id) VALUES (?, ?, ?)",
+      )
+      .run("/workspace/panopticon", 101, "legacy-session");
+    legacy.close();
+
+    const escapedPath = legacyPath.replaceAll("'", "''");
+    db.exec(`ATTACH DATABASE '${escapedPath}' AS old_db`);
+    try {
+      copyTableUsingCommonColumns(db, "user_config_snapshots");
+      copyTableUsingCommonColumns(db, "hook_events");
+      copyTableUsingCommonColumns(
+        db,
+        "sessions",
+        "COALESCE(source.has_scanner, 0) = 0",
+      );
+      copyTableUsingCommonColumns(db, "session_repositories");
+      copyTableUsingCommonColumns(db, "session_cwds");
+    } finally {
+      db.exec("DETACH DATABASE old_db");
+      fs.rmSync(legacyPath, { force: true });
+    }
+
+    expect(
+      db
+        .prepare(
+          `SELECT device_name, target, snapshot_at_ms, content_hash,
+                  permissions, memory_files
+             FROM user_config_snapshots WHERE id = 1`,
+        )
+        .get(),
+    ).toEqual({
+      device_name: "legacy-device",
+      target: "codex",
+      snapshot_at_ms: 1_789_100_000_000,
+      content_hash: "a".repeat(64),
+      permissions: '{"allow":["Read"]}',
+      memory_files: '{"project":{"MEMORY.md":"notes"}}',
+    });
+    expect(
+      db
+        .prepare(
+          `SELECT target, sync_id, tool_result_stdout, tool_result_stderr,
+                  tool_result_interrupted, tool_result_exit_code,
+                  tool_result_status, tool_result_is_error, tool_result_error
+             FROM hook_events WHERE id = 1`,
+        )
+        .get(),
+    ).toEqual({
+      target: "codex",
+      sync_id: "0123456789abcdef",
+      tool_result_stdout: "stdout",
+      tool_result_stderr: "stderr",
+      tool_result_interrupted: 1,
+      tool_result_exit_code: 17,
+      tool_result_status: "complete",
+      tool_result_is_error: 0,
+      tool_result_error: "error text",
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT first_prompt, has_scanner, target FROM sessions WHERE session_id = ?",
+        )
+        .get("legacy-session"),
+    ).toEqual({
+      first_prompt: "legacy prompt",
+      has_scanner: 0,
+      target: "codex",
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT repository, branch, first_seen_ms FROM session_repositories WHERE session_id = ?",
+        )
+        .get("legacy-session"),
+    ).toEqual({
+      repository: "fml-inc/panopticon",
+      branch: "main",
+      first_seen_ms: 100,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT cwd, first_seen_ms FROM session_cwds WHERE session_id = ?",
+        )
+        .get("legacy-session"),
+    ).toEqual({ cwd: "/workspace/panopticon", first_seen_ms: 101 });
+  });
+
+  it("rejects a source schema missing a required destination column", () => {
+    const db = getDb();
+    const legacyPath = `${config.dbPath}-legacy-required-column`;
+    fs.rmSync(legacyPath, { force: true });
+    db.exec(`
+      CREATE TABLE copy_required_guard (
+        id INTEGER PRIMARY KEY,
+        required_value TEXT NOT NULL,
+        optional_value TEXT,
+        defaulted_value TEXT NOT NULL DEFAULT 'fresh'
+      )
+    `);
+    const legacy = new Database(legacyPath);
+    legacy.exec(`
+      CREATE TABLE copy_required_guard (
+        id INTEGER PRIMARY KEY,
+        optional_value TEXT
+      );
+      INSERT INTO copy_required_guard (id, optional_value)
+      VALUES (1, 'legacy')
+    `);
+    legacy.close();
+
+    const escapedPath = legacyPath.replaceAll("'", "''");
+    db.exec(`ATTACH DATABASE '${escapedPath}' AS old_db`);
+    try {
+      expect(() =>
+        copyTableUsingCommonColumns(db, "copy_required_guard"),
+      ).toThrowError(
+        "Cannot copy copy_required_guard: source is missing required destination column: required_value",
+      );
+      expect(
+        db.prepare("SELECT COUNT(*) AS count FROM copy_required_guard").get(),
+      ).toEqual({ count: 0 });
+    } finally {
+      db.exec("DETACH DATABASE old_db");
+      fs.rmSync(legacyPath, { force: true });
+    }
+  });
+
+  it("still ignores duplicate conflicts while copying compatible rows", () => {
+    const db = getDb();
+    const legacyPath = `${config.dbPath}-legacy-duplicate-copy`;
+    fs.rmSync(legacyPath, { force: true });
+    db.exec(`
+      CREATE TABLE copy_duplicate_guard (
+        id INTEGER PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      INSERT INTO copy_duplicate_guard (id, value) VALUES (1, 'current')
+    `);
+    const legacy = new Database(legacyPath);
+    legacy.exec(`
+      CREATE TABLE copy_duplicate_guard (
+        id INTEGER PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      INSERT INTO copy_duplicate_guard (id, value) VALUES
+        (1, 'legacy duplicate'),
+        (2, 'legacy new')
+    `);
+    legacy.close();
+
+    const escapedPath = legacyPath.replaceAll("'", "''");
+    db.exec(`ATTACH DATABASE '${escapedPath}' AS old_db`);
+    try {
+      expect(copyTableUsingCommonColumns(db, "copy_duplicate_guard")).toBe(1);
+    } finally {
+      db.exec("DETACH DATABASE old_db");
+      fs.rmSync(legacyPath, { force: true });
+    }
+
+    expect(
+      db
+        .prepare("SELECT id, value FROM copy_duplicate_guard ORDER BY id")
+        .all(),
+    ).toEqual([
+      { id: 1, value: "current" },
+      { id: 2, value: "legacy new" },
+    ]);
+  });
+});
+
 describe("reparseAll", () => {
+  it("aborts before swap when preserved data cannot satisfy the fresh schema", () => {
+    fakeDiscoverMock.mockReturnValue([]);
+    const db = getDb();
+    db.exec(`
+      DROP TABLE repo_config_snapshots;
+      CREATE TABLE repo_config_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repository TEXT NOT NULL,
+        session_id TEXT,
+        snapshot_at_ms INTEGER NOT NULL,
+        content_hash TEXT NOT NULL
+      );
+      INSERT INTO repo_config_snapshots
+        (repository, session_id, snapshot_at_ms, content_hash)
+      VALUES ('fml-inc/panopticon', 'legacy-session', 100, 'legacy-hash')
+    `);
+
+    const result = reparseAll();
+    expect(result.success).toBe(false);
+    expect(result.error).toContain(
+      "source is missing required destination column: cwd",
+    );
+
+    const originalDb = getDb();
+    expect(
+      originalDb
+        .prepare("SELECT repository FROM repo_config_snapshots WHERE id = 1")
+        .get(),
+    ).toEqual({ repository: "fml-inc/panopticon" });
+    expect(
+      (
+        originalDb
+          .prepare("PRAGMA table_info(repo_config_snapshots)")
+          .all() as Array<{ name: string }>
+      ).some((column) => column.name === "cwd"),
+    ).toBe(false);
+    expect(fs.existsSync(`${config.dbPath}-reparse`)).toBe(false);
+  });
+
   it("preserves hook-only and otel-only sessions across atomic reparse", () => {
     const scannerSessionId = "scanner-reparse-session";
     const hooksOnlySessionId = "hooks-only-session";
@@ -962,6 +1298,20 @@ describe("reparseAll", () => {
           ].join("\n"),
         }),
       );
+
+      upsertSession({
+        session_id: scannerSessionId,
+        target: "codex",
+        started_at_ms: 1_713_670_416_000,
+        model: "claude-sonnet-4",
+        has_hooks: 1,
+        has_otel: 1,
+        has_scanner: 1,
+        relationship_type: "standalone",
+      });
+      getDb()
+        .prepare("UPDATE sessions SET models = ? WHERE session_id = ?")
+        .run("claude-sonnet-4,observer-enriched-model", scannerSessionId);
 
       upsertSession({
         session_id: hooksOnlySessionId,
@@ -1036,6 +1386,13 @@ describe("reparseAll", () => {
           )
           .get(otelOnlySessionId),
       ).toEqual({ count: 1 });
+      expect(
+        db
+          .prepare("SELECT models FROM sessions WHERE session_id = ?")
+          .get(scannerSessionId),
+      ).toEqual({
+        models: "gpt-5.4,claude-sonnet-4,observer-enriched-model",
+      });
     } finally {
       fs.rmSync(scratchDir, { recursive: true, force: true });
     }

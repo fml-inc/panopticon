@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const discoverMock = vi.fn();
 const parseFileMock = vi.fn();
+const validateParserStateMock = vi.fn();
 const { runSessionSummaryPassMock } = vi.hoisted(() => ({
   runSessionSummaryPassMock: vi.fn(),
 }));
@@ -81,6 +82,7 @@ vi.mock("../targets/registry.js", () => ({
       scanner: {
         discover: discoverMock,
         parseFile: parseFileMock,
+        validateParserState: validateParserStateMock,
         normalizeToolCategory: () => "fake",
       },
     },
@@ -130,10 +132,13 @@ import { captureException } from "../sentry.js";
 import { createScannerLoop, scanOnce } from "./loop.js";
 import {
   insertMessages,
+  insertScannerEvents,
   insertTurns,
   readFileWatermark,
   readKnownScannerFiles,
   readSessionIdByScannerFile,
+  resetFileForReparse,
+  updateSessionTotals,
   upsertSession,
   writeFileWatermark,
 } from "./store.js";
@@ -143,6 +148,8 @@ describe("scanOnce progress", () => {
     vi.clearAllMocks();
     discoverMock.mockReset();
     parseFileMock.mockReset();
+    validateParserStateMock.mockReset();
+    validateParserStateMock.mockReturnValue(true);
     runSessionSummaryPassMock.mockReset();
     runSessionSummaryPassMock.mockResolvedValue({ updated: 0 });
     vi.mocked(needsRawDataResync).mockReturnValue(false);
@@ -211,7 +218,7 @@ describe("scanOnce progress", () => {
     const result = scanOnce();
 
     expect(result.filesScanned).toBe(1);
-    expect(parseFileMock).toHaveBeenCalledWith(filePath, 0);
+    expect(parseFileMock).toHaveBeenCalledWith(filePath, 0, undefined);
     expect(vi.mocked(upsertSession)).toHaveBeenCalledWith(
       { sessionId: "session-known" },
       filePath,
@@ -258,9 +265,12 @@ describe("scanOnce progress", () => {
     fs.writeFileSync(filePath, "fixture");
 
     discoverMock.mockReturnValue([{ filePath }]);
+    const previousParserState = { schemaVersion: 1, pending: ["call-1"] };
+    const nextParserState = { schemaVersion: 1, pending: [] };
     vi.mocked(readFileWatermark).mockReturnValue({
       byteOffset: 7,
       sessionId: "session-1",
+      parserState: previousParserState,
     });
     parseFileMock.mockReturnValue({
       turns: [
@@ -301,6 +311,7 @@ describe("scanOnce progress", () => {
         },
       ],
       newByteOffset: 42,
+      parserState: nextParserState,
     });
 
     const result = scanOnce();
@@ -330,10 +341,99 @@ describe("scanOnce progress", () => {
       undefined,
     );
     expect(vi.mocked(readSessionIdByScannerFile)).not.toHaveBeenCalled();
+    expect(validateParserStateMock).toHaveBeenCalledWith(previousParserState);
+    expect(parseFileMock).toHaveBeenCalledWith(
+      filePath,
+      7,
+      previousParserState,
+    );
     expect(vi.mocked(writeFileWatermark)).toHaveBeenCalledWith(
       filePath,
       42,
       "session-1",
+      nextParserState,
+    );
+    expect(
+      Math.min(...vi.mocked(updateSessionTotals).mock.invocationCallOrder),
+    ).toBeGreaterThan(
+      Math.max(...vi.mocked(insertMessages).mock.invocationCallOrder),
+    );
+  });
+
+  it("reparses from byte zero when a stateful checkpoint is invalid at EOF", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pano-loop-test-"));
+    const filePath = path.join(tempDir, "session.jsonl");
+    fs.writeFileSync(filePath, "fixture");
+
+    const invalidParserState = { schemaVersion: 0 };
+    const rebuiltParserState = { schemaVersion: 1, pending: [] };
+    discoverMock.mockReturnValue([{ filePath }]);
+    vi.mocked(readFileWatermark).mockReturnValue({
+      byteOffset: 7,
+      sessionId: "session-1",
+      parserState: invalidParserState,
+    });
+    validateParserStateMock.mockReturnValue(false);
+    parseFileMock.mockReturnValue({
+      meta: { sessionId: "session-1" },
+      turns: [],
+      events: [],
+      messages: [],
+      newByteOffset: 7,
+      parserState: rebuiltParserState,
+      absoluteIndices: true,
+    });
+
+    scanOnce();
+
+    expect(validateParserStateMock).toHaveBeenCalledWith(invalidParserState);
+    expect(vi.mocked(resetFileForReparse)).toHaveBeenCalledWith(
+      filePath,
+      "session-1",
+    );
+    expect(parseFileMock).toHaveBeenCalledWith(filePath, 0, undefined);
+    expect(vi.mocked(writeFileWatermark)).toHaveBeenCalledWith(
+      filePath,
+      7,
+      "session-1",
+      rebuiltParserState,
+    );
+  });
+
+  it("preserves absolute event indices from a stateful parser", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pano-loop-test-"));
+    const filePath = path.join(tempDir, "session.jsonl");
+    fs.writeFileSync(filePath, "fixture appended");
+
+    const parserState = { schemaVersion: 1 };
+    discoverMock.mockReturnValue([{ filePath }]);
+    vi.mocked(readFileWatermark).mockReturnValue({
+      byteOffset: 7,
+      sessionId: "session-1",
+      parserState,
+    });
+    parseFileMock.mockReturnValue({
+      meta: { sessionId: "session-1" },
+      turns: [],
+      events: [
+        {
+          sessionId: "session-1",
+          eventIndex: 42,
+          eventType: "tool_call",
+          timestampMs: 10,
+        },
+      ],
+      messages: [],
+      newByteOffset: 16,
+      parserState,
+      absoluteIndices: true,
+    });
+
+    scanOnce();
+
+    expect(vi.mocked(insertScannerEvents)).toHaveBeenCalledWith(
+      [expect.objectContaining({ eventIndex: 42 })],
+      "fake",
     );
   });
 
@@ -382,6 +482,7 @@ describe("scanOnce progress", () => {
       filePath,
       99,
       "main",
+      undefined,
     );
   });
 
@@ -410,6 +511,7 @@ describe("scanOnce progress", () => {
       filePath,
       42,
       "session-2",
+      undefined,
     );
   });
 
@@ -444,6 +546,7 @@ describe("scanOnce progress", () => {
     expect(vi.mocked(writeFileWatermark)).toHaveBeenCalledWith(
       filePath,
       42,
+      undefined,
       undefined,
     );
     expect(vi.mocked(upsertSession)).not.toHaveBeenCalled();

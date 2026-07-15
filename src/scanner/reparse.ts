@@ -22,6 +22,7 @@ import {
   runMigrations,
   SCHEMA_SQL,
 } from "../db/schema.js";
+import { mergeSessionModels } from "../db/session-models.js";
 import { rebuildIntentClaimsFromHooks } from "../intent/asserters/from_hooks.js";
 import { reconcileLandedClaimsFromDisk } from "../intent/asserters/landed_from_disk.js";
 import { rebuildIntentProjection } from "../intent/project.js";
@@ -63,6 +64,141 @@ const SESSION_MERGE_COLUMNS = [
   "is_automated",
   "created_at",
 ];
+
+function quoteIdentifier(identifier: string): string {
+  return `"${identifier.replaceAll('"', '""')}"`;
+}
+
+interface TableColumnInfo {
+  name: string;
+  notnull: number;
+  dflt_value: string | null;
+  pk: number;
+}
+
+class MissingRequiredCopyColumnsError extends Error {
+  constructor(table: string, columns: string[]) {
+    super(
+      `Cannot copy ${table}: source is missing required destination column${columns.length === 1 ? "" : "s"}: ${columns.join(", ")}`,
+    );
+    this.name = "MissingRequiredCopyColumnsError";
+  }
+}
+
+function rethrowMissingRequiredCopyColumns(error: unknown): void {
+  if (error instanceof MissingRequiredCopyColumnsError) throw error;
+}
+
+function readTableColumns(
+  db: Database,
+  schema: "main" | "old_db",
+  table: string,
+): TableColumnInfo[] {
+  return db
+    .prepare(
+      `PRAGMA ${quoteIdentifier(schema)}.table_info(${quoteIdentifier(table)})`,
+    )
+    .all() as TableColumnInfo[];
+}
+
+function commonTableColumns(db: Database, table: string): string[] {
+  const oldColumns = new Set(
+    readTableColumns(db, "old_db", table).map((column) => column.name),
+  );
+  return readTableColumns(db, "main", table)
+    .map((column) => column.name)
+    .filter((column) => oldColumns.has(column));
+}
+
+function missingRequiredSourceColumns(db: Database, table: string): string[] {
+  const sourceColumns = readTableColumns(db, "old_db", table);
+  // An absent legacy table is expected for features introduced after the
+  // database was created. Its existing "no common columns" error remains
+  // non-fatal at the call sites below.
+  if (sourceColumns.length === 0) return [];
+
+  const sourceColumnNames = new Set(sourceColumns.map((column) => column.name));
+  return readTableColumns(db, "main", table)
+    .filter(
+      (column) =>
+        column.notnull === 1 &&
+        column.dflt_value == null &&
+        column.pk === 0 &&
+        !sourceColumnNames.has(column.name),
+    )
+    .map((column) => column.name);
+}
+
+/**
+ * Copy only columns present in both attached schemas, naming every column on
+ * both sides. SQLite's `INSERT ... SELECT *` binds by ordinal, so an ALTER
+ * TABLE-appended legacy column can otherwise silently shift values into the
+ * fresh schema's newer column order during atomic reparse.
+ */
+export function copyTableUsingCommonColumns(
+  db: Database,
+  table: string,
+  sourceWhere?: string,
+): number {
+  const columns = commonTableColumns(db, table);
+  if (columns.length === 0) {
+    throw new Error(`No common columns found for ${table}`);
+  }
+  const missingRequiredColumns = missingRequiredSourceColumns(db, table);
+  if (missingRequiredColumns.length > 0) {
+    throw new MissingRequiredCopyColumnsError(table, missingRequiredColumns);
+  }
+
+  const tableSql = quoteIdentifier(table);
+  const columnSql = columns.map(quoteIdentifier).join(", ");
+  const selectSql = columns
+    .map((column) => `source.${quoteIdentifier(column)}`)
+    .join(", ");
+  const result = db
+    .prepare(
+      `INSERT OR IGNORE INTO main.${tableSql} (${columnSql})
+       SELECT ${selectSql}
+         FROM old_db.${tableSql} AS source
+         ${sourceWhere ? `WHERE ${sourceWhere}` : ""}`,
+    )
+    .run();
+  return result.changes;
+}
+
+function mergePreservedSessionModels(db: Database): void {
+  const columns = new Set(commonTableColumns(db, "sessions"));
+  if (!columns.has("session_id") || !columns.has("models")) return;
+
+  const hasModel = columns.has("model");
+  const rows = db
+    .prepare(
+      `SELECT current.session_id,
+              current.models AS scanner_models,
+              previous.models AS existing_models,
+              ${hasModel ? "previous.model" : "NULL"} AS existing_model
+         FROM main.sessions AS current
+         JOIN old_db.sessions AS previous
+           ON previous.session_id = current.session_id`,
+    )
+    .all() as Array<{
+    session_id: string;
+    scanner_models: string | null;
+    existing_models: string | null;
+    existing_model: string | null;
+  }>;
+  const update = db.prepare(
+    `UPDATE main.sessions
+        SET models = ?, sync_seq = COALESCE(sync_seq, 0) + 1
+      WHERE session_id = ? AND models IS NOT ?`,
+  );
+  for (const row of rows) {
+    const merged = mergeSessionModels(
+      [row.scanner_models],
+      [row.existing_models, row.existing_model],
+    );
+    update.run(merged, row.session_id, merged);
+  }
+}
 
 export interface ReparseResult {
   success: boolean;
@@ -466,10 +602,9 @@ export function reparseAll(
     const tx = tempDb.transaction(() => {
       for (const table of PRESERVED_TABLES) {
         try {
-          tempDb.exec(
-            `INSERT OR IGNORE INTO main.${table} SELECT * FROM old_db.${table}`,
-          );
+          copyTableUsingCommonColumns(tempDb, table);
         } catch (e) {
+          rethrowMissingRequiredCopyColumns(e);
           log(`  Skipping ${table}: ${e instanceof Error ? e.message : e}`);
         }
       }
@@ -487,45 +622,52 @@ export function reparseAll(
       // sessions are rebuilt from raw files above and should remain owned by
       // the reparse output.
       try {
-        tempDb.exec(`
-          INSERT OR IGNORE INTO main.sessions
-          SELECT *
-          FROM old_db.sessions
-          WHERE COALESCE(old_db.sessions.has_scanner, 0) = 0
-        `);
+        copyTableUsingCommonColumns(
+          tempDb,
+          "sessions",
+          "COALESCE(source.has_scanner, 0) = 0",
+        );
       } catch (e) {
+        rethrowMissingRequiredCopyColumns(e);
         log(
           `  Non-scanner session preserve: ${e instanceof Error ? e.message : e}`,
         );
       }
 
       // Merge session metadata from hooks/OTLP into scanner-created sessions
-      const setClauses = SESSION_MERGE_COLUMNS.map(
-        (col) => `${col} = old_db.sessions.${col}`,
-      ).join(", ");
       try {
-        tempDb.exec(`
-          UPDATE main.sessions SET ${setClauses}
-          FROM old_db.sessions
-          WHERE main.sessions.session_id = old_db.sessions.session_id
-        `);
+        const commonColumns = new Set(commonTableColumns(tempDb, "sessions"));
+        const setClauses = SESSION_MERGE_COLUMNS.filter((column) =>
+          commonColumns.has(column),
+        )
+          .map(
+            (column) =>
+              `${quoteIdentifier(column)} = old_db.sessions.${quoteIdentifier(column)}`,
+          )
+          .join(", ");
+        if (setClauses.length > 0) {
+          tempDb.exec(`
+            UPDATE main.sessions SET ${setClauses}
+            FROM old_db.sessions
+            WHERE main.sessions.session_id = old_db.sessions.session_id
+          `);
+        }
+        mergePreservedSessionModels(tempDb);
       } catch (e) {
         log(`  Session merge: ${e instanceof Error ? e.message : e}`);
       }
 
       // Copy session_repositories and session_cwds
       try {
-        tempDb.exec(
-          "INSERT OR IGNORE INTO main.session_repositories SELECT * FROM old_db.session_repositories",
-        );
+        copyTableUsingCommonColumns(tempDb, "session_repositories");
       } catch (e) {
+        rethrowMissingRequiredCopyColumns(e);
         log(`  session_repositories: ${e instanceof Error ? e.message : e}`);
       }
       try {
-        tempDb.exec(
-          "INSERT OR IGNORE INTO main.session_cwds SELECT * FROM old_db.session_cwds",
-        );
+        copyTableUsingCommonColumns(tempDb, "session_cwds");
       } catch (e) {
+        rethrowMissingRequiredCopyColumns(e);
         log(`  session_cwds: ${e instanceof Error ? e.message : e}`);
       }
 
@@ -564,6 +706,9 @@ export function reparseAll(
     clearScannerStatus();
     (config as { dbPath: string }).dbPath = savedDbPath;
     closeDb();
+    try {
+      tempDb.close();
+    } catch {}
     log(`Failed to copy preserved data: ${err}`);
     getDb(); // reopen original
     removeTempFiles(tempPath);

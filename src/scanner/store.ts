@@ -1,6 +1,7 @@
 import path from "node:path";
 import { refreshIfStale } from "../db/pricing.js";
 import { getDb } from "../db/schema.js";
+import { mergeSessionModels } from "../db/session-models.js";
 import {
   upsertSessionCwd,
   upsertSessionRepository,
@@ -60,6 +61,7 @@ export interface SavedSyncIds {
 export interface FileWatermarkState {
   byteOffset: number;
   sessionId?: string;
+  parserState?: unknown;
 }
 
 // ── Session upsert (writes to unified sessions table) ───────────────────────
@@ -567,7 +569,8 @@ export function updateSessionTotals(sessionId: string): void {
       `SELECT total_input_tokens AS i, total_output_tokens AS o,
               total_cache_read_tokens AS cr, total_cache_creation_tokens AS cc,
               total_reasoning_tokens AS rt, turn_count AS tc,
-              tool_counts AS tj, event_type_counts AS ej
+              tool_counts AS tj, event_type_counts AS ej,
+              model, models
          FROM sessions WHERE session_id = ?`,
     )
     .get(sessionId) as
@@ -580,8 +583,27 @@ export function updateSessionTotals(sessionId: string): void {
         tc: number;
         tj: string | null;
         ej: string | null;
+        model: string | null;
+        models: string | null;
       }
     | undefined;
+
+  const scannerModels = (
+    db
+      .prepare(
+        `SELECT model
+           FROM scanner_turns
+          WHERE session_id = ?
+            AND model IS NOT NULL
+            AND TRIM(model) != ''
+          ORDER BY turn_index ASC, timestamp_ms ASC, id ASC`,
+      )
+      .all(sessionId) as Array<{ model: string }>
+  ).map((row) => row.model);
+  const newModels = mergeSessionModels(scannerModels, [
+    before?.models,
+    before?.model,
+  ]);
 
   db.prepare(UPDATE_TOTALS_SQL).run(
     sessionId,
@@ -651,26 +673,33 @@ export function updateSessionTotals(sessionId: string): void {
     before.rt !== after.rt ||
     before.tc !== after.tc ||
     (before.tj ?? null) !== newToolCountsJson ||
-    (before.ej ?? null) !== newEventCountsJson;
+    (before.ej ?? null) !== newEventCountsJson ||
+    (before.models ?? null) !== newModels;
 
   if (hasCounts) {
-    // Persist counts; advance sync_seq only when a synced column changed.
+    // Persist the scanner projections; advance sync_seq only when a synced
+    // column changed.
     db.prepare(
       changed
         ? `UPDATE sessions
-             SET tool_counts = ?, event_type_counts = ?,
+             SET tool_counts = ?, event_type_counts = ?, models = ?,
                  sync_seq = COALESCE(sync_seq, 0) + 1
              WHERE session_id = ?`
         : `UPDATE sessions
-             SET tool_counts = ?, event_type_counts = ?
+             SET tool_counts = ?, event_type_counts = ?, models = ?
              WHERE session_id = ?`,
-    ).run(newToolCountsJson, newEventCountsJson, sessionId);
-  } else if (changed) {
-    // No tool/event rows, but token totals changed (e.g. hermes's late
-    // aggregate update) — still mark the session for re-sync.
+    ).run(newToolCountsJson, newEventCountsJson, newModels, sessionId);
+  } else {
+    // No tool/event rows, but token totals or the model projection may have
+    // changed (for example hermes's late aggregate update). Persist models in
+    // either case and only mark the session for re-sync on an actual change.
     db.prepare(
-      "UPDATE sessions SET sync_seq = COALESCE(sync_seq, 0) + 1 WHERE session_id = ?",
-    ).run(sessionId);
+      changed
+        ? `UPDATE sessions
+             SET models = ?, sync_seq = COALESCE(sync_seq, 0) + 1
+             WHERE session_id = ?`
+        : "UPDATE sessions SET models = ? WHERE session_id = ?",
+    ).run(newModels, sessionId);
   }
   // Scanner produces token data that needs pricing for cost queries
   refreshIfStale().catch(() => {});
@@ -704,17 +733,32 @@ export function readFileWatermark(filePath: string): FileWatermarkState {
   const db = getDb();
   const row = db
     .prepare(
-      "SELECT byte_offset, session_id FROM scanner_file_watermarks WHERE file_path = ?",
+      "SELECT byte_offset, session_id, parser_state FROM scanner_file_watermarks WHERE file_path = ?",
     )
     .get(filePath) as
     | {
         byte_offset: number;
         session_id: string | null;
+        parser_state: string | null;
       }
     | undefined;
+
+  let parserState: unknown;
+  if (row?.parser_state != null) {
+    try {
+      parserState = JSON.parse(row.parser_state);
+    } catch {
+      // A malformed checkpoint must not prevent the underlying session file
+      // from being scanned. Treat it as absent so a stateful target resets and
+      // rebuilds its checkpoint from byte zero.
+      parserState = undefined;
+    }
+  }
+
   return {
     byteOffset: row?.byte_offset ?? 0,
     sessionId: row?.session_id ?? undefined,
+    parserState,
   };
 }
 
@@ -722,16 +766,32 @@ export function writeFileWatermark(
   filePath: string,
   byteOffset: number,
   sessionId?: string,
+  parserState?: unknown,
 ): void {
+  const serializedParserState =
+    parserState === undefined ? null : JSON.stringify(parserState);
+  if (parserState !== undefined && serializedParserState === undefined) {
+    throw new TypeError("Scanner parser state is not JSON-serializable");
+  }
+
   const db = getDb();
   db.prepare(
-    `INSERT INTO scanner_file_watermarks (file_path, byte_offset, last_scanned_ms, session_id)
-     VALUES (?, ?, ?, ?)
+    `INSERT INTO scanner_file_watermarks (
+       file_path, byte_offset, last_scanned_ms, session_id, parser_state
+     )
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(file_path) DO UPDATE SET
        byte_offset = excluded.byte_offset,
        last_scanned_ms = excluded.last_scanned_ms,
-       session_id = COALESCE(excluded.session_id, scanner_file_watermarks.session_id)`,
-  ).run(filePath, byteOffset, Date.now(), sessionId ?? null);
+       session_id = COALESCE(excluded.session_id, scanner_file_watermarks.session_id),
+       parser_state = excluded.parser_state`,
+  ).run(
+    filePath,
+    byteOffset,
+    Date.now(),
+    sessionId ?? null,
+    serializedParserState,
+  );
 }
 
 /**
@@ -749,41 +809,46 @@ export function resetFileForReparse(
   const db = getDb();
   const saved: SavedSyncIds = { turns: [], events: [], toolCalls: [] };
 
-  db.prepare("DELETE FROM scanner_file_watermarks WHERE file_path = ?").run(
-    filePath,
-  );
-  if (sessionId) {
-    db.prepare("DELETE FROM scanner_turns WHERE session_id = ?").run(sessionId);
-    db.prepare("DELETE FROM scanner_events WHERE session_id = ?").run(
-      sessionId,
+  const reset = db.transaction(() => {
+    db.prepare("DELETE FROM scanner_file_watermarks WHERE file_path = ?").run(
+      filePath,
     );
-    db.prepare("DELETE FROM tool_calls WHERE session_id = ?").run(sessionId);
-    db.prepare(
-      "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id = ?)",
-    ).run(sessionId);
-    db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
-    // Also clean up any previously-detected fork sessions from this file
-    const forkSessionFilter =
-      "SELECT session_id FROM sessions WHERE parent_session_id = ? AND relationship_type = 'fork'";
-    db.prepare(
-      `DELETE FROM scanner_turns WHERE session_id IN (${forkSessionFilter})`,
-    ).run(sessionId);
-    db.prepare(
-      `DELETE FROM scanner_events WHERE session_id IN (${forkSessionFilter})`,
-    ).run(sessionId);
-    db.prepare(
-      `DELETE FROM tool_calls WHERE session_id IN (${forkSessionFilter})`,
-    ).run(sessionId);
-    db.prepare(
-      `DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id IN (${forkSessionFilter}))`,
-    ).run(sessionId);
-    db.prepare(
-      `DELETE FROM messages WHERE session_id IN (${forkSessionFilter})`,
-    ).run(sessionId);
-    db.prepare(
-      "DELETE FROM sessions WHERE parent_session_id = ? AND relationship_type = 'fork'",
-    ).run(sessionId);
-  }
+    if (sessionId) {
+      db.prepare("DELETE FROM scanner_turns WHERE session_id = ?").run(
+        sessionId,
+      );
+      db.prepare("DELETE FROM scanner_events WHERE session_id = ?").run(
+        sessionId,
+      );
+      db.prepare("DELETE FROM tool_calls WHERE session_id = ?").run(sessionId);
+      db.prepare(
+        "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id = ?)",
+      ).run(sessionId);
+      db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
+      // Also clean up any previously-detected fork sessions from this file
+      const forkSessionFilter =
+        "SELECT session_id FROM sessions WHERE parent_session_id = ? AND relationship_type = 'fork'";
+      db.prepare(
+        `DELETE FROM scanner_turns WHERE session_id IN (${forkSessionFilter})`,
+      ).run(sessionId);
+      db.prepare(
+        `DELETE FROM scanner_events WHERE session_id IN (${forkSessionFilter})`,
+      ).run(sessionId);
+      db.prepare(
+        `DELETE FROM tool_calls WHERE session_id IN (${forkSessionFilter})`,
+      ).run(sessionId);
+      db.prepare(
+        `DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id IN (${forkSessionFilter}))`,
+      ).run(sessionId);
+      db.prepare(
+        `DELETE FROM messages WHERE session_id IN (${forkSessionFilter})`,
+      ).run(sessionId);
+      db.prepare(
+        "DELETE FROM sessions WHERE parent_session_id = ? AND relationship_type = 'fork'",
+      ).run(sessionId);
+    }
+  });
+  reset();
 
   return saved;
 }
