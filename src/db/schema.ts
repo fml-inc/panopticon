@@ -262,7 +262,8 @@ CREATE TABLE IF NOT EXISTS scanner_file_watermarks (
   byte_offset INTEGER NOT NULL DEFAULT 0,
   last_scanned_ms INTEGER NOT NULL,
   archived_size INTEGER DEFAULT 0,
-  session_id TEXT
+  session_id TEXT,
+  parser_state TEXT
 );
 
 -- ── Model pricing ───────────────────────────────────────────────────────────

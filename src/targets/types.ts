@@ -390,10 +390,15 @@ export interface ParseResult {
   messages: ParsedMessage[];
   newByteOffset: number;
   /**
-   * When true, turn indices are absolute (0-based from start of session)
-   * and the caller should NOT re-index them. Used by parsers that re-read
-   * the full file (e.g. Gemini JSON) rather than reading incrementally.
-   * INSERT OR IGNORE handles dedup via the UNIQUE constraint.
+   * JSON-serializable target parser checkpoint to persist atomically with the
+   * file byte offset. Stateful parsers use this to carry records that span
+   * incremental reads without replaying the full file.
+   */
+  parserState?: unknown;
+  /**
+   * When true, turn indices, message ordinals, and event indices are absolute
+   * (0-based from the start of the session) and the caller should not re-index
+   * them. INSERT OR IGNORE then makes replay after a crash idempotent.
    */
   absoluteIndices?: boolean;
   /** Additional sessions from DAG fork detection (branched conversations). */
@@ -421,7 +426,17 @@ export interface TargetScannerSpec {
    * Parse a session file. Receives the file path and current byte offset.
    * Returns parsed data and new byte offset, or null if no new data.
    */
-  parseFile(filePath: string, fromByteOffset: number): ParseResult | null;
+  parseFile(
+    filePath: string,
+    fromByteOffset: number,
+    parserState?: unknown,
+  ): ParseResult | null;
+  /**
+   * Validate a persisted parser checkpoint before an incremental read. When
+   * present, a nonzero watermark without valid state is reset and reparsed
+   * from byte zero before parseFile is called.
+   */
+  validateParserState?(parserState: unknown): boolean;
   /** Normalize a tool name to a standard category for analytics grouping. */
   normalizeToolCategory(toolName: string): string;
 }

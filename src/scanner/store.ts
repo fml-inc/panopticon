@@ -60,6 +60,7 @@ export interface SavedSyncIds {
 export interface FileWatermarkState {
   byteOffset: number;
   sessionId?: string;
+  parserState?: unknown;
 }
 
 // ── Session upsert (writes to unified sessions table) ───────────────────────
@@ -704,17 +705,32 @@ export function readFileWatermark(filePath: string): FileWatermarkState {
   const db = getDb();
   const row = db
     .prepare(
-      "SELECT byte_offset, session_id FROM scanner_file_watermarks WHERE file_path = ?",
+      "SELECT byte_offset, session_id, parser_state FROM scanner_file_watermarks WHERE file_path = ?",
     )
     .get(filePath) as
     | {
         byte_offset: number;
         session_id: string | null;
+        parser_state: string | null;
       }
     | undefined;
+
+  let parserState: unknown;
+  if (row?.parser_state != null) {
+    try {
+      parserState = JSON.parse(row.parser_state);
+    } catch {
+      // A malformed checkpoint must not prevent the underlying session file
+      // from being scanned. Treat it as absent so a stateful target resets and
+      // rebuilds its checkpoint from byte zero.
+      parserState = undefined;
+    }
+  }
+
   return {
     byteOffset: row?.byte_offset ?? 0,
     sessionId: row?.session_id ?? undefined,
+    parserState,
   };
 }
 
@@ -722,16 +738,32 @@ export function writeFileWatermark(
   filePath: string,
   byteOffset: number,
   sessionId?: string,
+  parserState?: unknown,
 ): void {
+  const serializedParserState =
+    parserState === undefined ? null : JSON.stringify(parserState);
+  if (parserState !== undefined && serializedParserState === undefined) {
+    throw new TypeError("Scanner parser state is not JSON-serializable");
+  }
+
   const db = getDb();
   db.prepare(
-    `INSERT INTO scanner_file_watermarks (file_path, byte_offset, last_scanned_ms, session_id)
-     VALUES (?, ?, ?, ?)
+    `INSERT INTO scanner_file_watermarks (
+       file_path, byte_offset, last_scanned_ms, session_id, parser_state
+     )
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(file_path) DO UPDATE SET
        byte_offset = excluded.byte_offset,
        last_scanned_ms = excluded.last_scanned_ms,
-       session_id = COALESCE(excluded.session_id, scanner_file_watermarks.session_id)`,
-  ).run(filePath, byteOffset, Date.now(), sessionId ?? null);
+       session_id = COALESCE(excluded.session_id, scanner_file_watermarks.session_id),
+       parser_state = excluded.parser_state`,
+  ).run(
+    filePath,
+    byteOffset,
+    Date.now(),
+    sessionId ?? null,
+    serializedParserState,
+  );
 }
 
 /**
@@ -749,41 +781,46 @@ export function resetFileForReparse(
   const db = getDb();
   const saved: SavedSyncIds = { turns: [], events: [], toolCalls: [] };
 
-  db.prepare("DELETE FROM scanner_file_watermarks WHERE file_path = ?").run(
-    filePath,
-  );
-  if (sessionId) {
-    db.prepare("DELETE FROM scanner_turns WHERE session_id = ?").run(sessionId);
-    db.prepare("DELETE FROM scanner_events WHERE session_id = ?").run(
-      sessionId,
+  const reset = db.transaction(() => {
+    db.prepare("DELETE FROM scanner_file_watermarks WHERE file_path = ?").run(
+      filePath,
     );
-    db.prepare("DELETE FROM tool_calls WHERE session_id = ?").run(sessionId);
-    db.prepare(
-      "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id = ?)",
-    ).run(sessionId);
-    db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
-    // Also clean up any previously-detected fork sessions from this file
-    const forkSessionFilter =
-      "SELECT session_id FROM sessions WHERE parent_session_id = ? AND relationship_type = 'fork'";
-    db.prepare(
-      `DELETE FROM scanner_turns WHERE session_id IN (${forkSessionFilter})`,
-    ).run(sessionId);
-    db.prepare(
-      `DELETE FROM scanner_events WHERE session_id IN (${forkSessionFilter})`,
-    ).run(sessionId);
-    db.prepare(
-      `DELETE FROM tool_calls WHERE session_id IN (${forkSessionFilter})`,
-    ).run(sessionId);
-    db.prepare(
-      `DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id IN (${forkSessionFilter}))`,
-    ).run(sessionId);
-    db.prepare(
-      `DELETE FROM messages WHERE session_id IN (${forkSessionFilter})`,
-    ).run(sessionId);
-    db.prepare(
-      "DELETE FROM sessions WHERE parent_session_id = ? AND relationship_type = 'fork'",
-    ).run(sessionId);
-  }
+    if (sessionId) {
+      db.prepare("DELETE FROM scanner_turns WHERE session_id = ?").run(
+        sessionId,
+      );
+      db.prepare("DELETE FROM scanner_events WHERE session_id = ?").run(
+        sessionId,
+      );
+      db.prepare("DELETE FROM tool_calls WHERE session_id = ?").run(sessionId);
+      db.prepare(
+        "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id = ?)",
+      ).run(sessionId);
+      db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
+      // Also clean up any previously-detected fork sessions from this file
+      const forkSessionFilter =
+        "SELECT session_id FROM sessions WHERE parent_session_id = ? AND relationship_type = 'fork'";
+      db.prepare(
+        `DELETE FROM scanner_turns WHERE session_id IN (${forkSessionFilter})`,
+      ).run(sessionId);
+      db.prepare(
+        `DELETE FROM scanner_events WHERE session_id IN (${forkSessionFilter})`,
+      ).run(sessionId);
+      db.prepare(
+        `DELETE FROM tool_calls WHERE session_id IN (${forkSessionFilter})`,
+      ).run(sessionId);
+      db.prepare(
+        `DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id IN (${forkSessionFilter}))`,
+      ).run(sessionId);
+      db.prepare(
+        `DELETE FROM messages WHERE session_id IN (${forkSessionFilter})`,
+      ).run(sessionId);
+      db.prepare(
+        "DELETE FROM sessions WHERE parent_session_id = ? AND relationship_type = 'fork'",
+      ).run(sessionId);
+    }
+  });
+  reset();
 
   return saved;
 }

@@ -1561,6 +1561,19 @@ export const MIGRATIONS: Migration[] = [
       backfillHookToolResultRawFields(db, { clearMissing: true });
     },
   },
+  {
+    id: 29,
+    name: "add_parser_state_to_scanner_file_watermarks",
+    up: (db) => {
+      if (!tableExists(db, "scanner_file_watermarks")) return;
+      addColumnIfMissing(
+        db,
+        "scanner_file_watermarks",
+        "parser_state",
+        "parser_state TEXT",
+      );
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------

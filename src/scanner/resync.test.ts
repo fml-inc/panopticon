@@ -220,6 +220,28 @@ describe("data version registry", () => {
     expect(versionRow.version).toBe(SCANNER_DATA_VERSION);
   });
 
+  it("treats scanner data from before parser checkpoints as stale", () => {
+    getDb();
+    closeDb();
+
+    const raw = new Database(config.dbPath);
+    raw
+      .prepare(
+        `UPDATE data_versions
+         SET version = ?, updated_at_ms = ?
+         WHERE component = ?`,
+      )
+      .run(4, Date.now(), "scanner.raw");
+    raw.close();
+
+    getDb();
+
+    expect(SCANNER_DATA_VERSION).toBe(5);
+    expect(needsRawDataResync()).toBe(true);
+    expect(needsResync()).toBe(true);
+    expect(staleDataComponents()).toContain("scanner.raw");
+  });
+
   it("higher raw component versions do not trigger resync", () => {
     getDb();
     markResyncComplete();

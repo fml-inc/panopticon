@@ -378,6 +378,7 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
         let reparsedFromStart = false;
         const watermark = readFileWatermark(filePath);
         let offset = watermark.byteOffset;
+        let parserState = offset > 0 ? watermark.parserState : undefined;
 
         // Detect file rotation/truncation/recreation: if the file is
         // smaller than the recorded watermark, the offset is meaningless.
@@ -397,13 +398,35 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
             log.scanner.warn(
               `${filePath}: file size ${currentSize} < watermark ${offset}, resetting (truncated/recreated)`,
             );
-            resetFileForReparse(filePath, watermark.sessionId);
+            const resetSessionId =
+              watermark.sessionId ??
+              readSessionIdByScannerFile(filePath, source);
+            resetFileForReparse(filePath, resetSessionId);
             offset = 0;
+            parserState = undefined;
           }
         }
 
+        // Stateful parsers cannot safely resume from a byte watermark without
+        // the matching parser checkpoint. Reset before parseFile so this also
+        // repairs dormant files that have no bytes appended after an upgrade.
+        if (
+          offset > 0 &&
+          target.scanner.validateParserState &&
+          !target.scanner.validateParserState(parserState)
+        ) {
+          log.scanner.warn(
+            `${filePath}: parser checkpoint missing or invalid at watermark ${offset}, resetting`,
+          );
+          const resetSessionId =
+            watermark.sessionId ?? readSessionIdByScannerFile(filePath, source);
+          resetFileForReparse(filePath, resetSessionId);
+          offset = 0;
+          parserState = undefined;
+        }
+
         let parseStartedAt = performance.now();
-        let result = target.scanner.parseFile(filePath, offset);
+        let result = target.scanner.parseFile(filePath, offset, parserState);
         fileParseMs += performance.now() - parseStartedAt;
         if (!result) {
           parseMs += fileParseMs;
@@ -427,8 +450,9 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
           targetProfile.reparses += 1;
           resetFileForReparse(filePath, result.meta?.sessionId);
           offset = 0;
+          parserState = undefined;
           parseStartedAt = performance.now();
-          result = target.scanner.parseFile(filePath, 0);
+          result = target.scanner.parseFile(filePath, 0, parserState);
           fileParseMs += performance.now() - parseStartedAt;
           if (!result) {
             parseMs += fileParseMs;
@@ -458,11 +482,13 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
             reindexMessages(result, maxOrd + 1);
           }
         }
-        if (result.meta?.sessionId && result.events.length > 0) {
+        if (
+          result.meta?.sessionId &&
+          result.events.length > 0 &&
+          !result.absoluteIndices
+        ) {
           const eventStart =
-            offset > 0 && !result.absoluteIndices
-              ? getEventCount(result.meta.sessionId, source)
-              : 0;
+            offset > 0 ? getEventCount(result.meta.sessionId, source) : 0;
           reindexEvents(result, eventStart);
         }
 
@@ -485,6 +511,7 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
             filePath,
             result.newByteOffset,
             result.meta?.sessionId,
+            result.parserState,
           );
           continue;
         }
@@ -512,7 +539,6 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
 
           if (fileResult.turns.length > 0) {
             changedTurns = insertTurns(fileResult.turns, source);
-            updateSessionTotals(sessionId);
           }
 
           if (fileResult.events.length > 0) {
@@ -525,6 +551,16 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
           ) {
             insertMessages(fileResult.messages, fileResult.orphanedToolResults);
             updateSessionMessageCounts(sessionId);
+          }
+          if (
+            fileResult.turns.length > 0 ||
+            fileResult.events.length > 0 ||
+            fileResult.messages.length > 0 ||
+            fileResult.orphanedToolResults?.size
+          ) {
+            // Tool calls are inserted with messages, so recompute all scanner
+            // totals only after every row from this checkpoint is durable.
+            updateSessionTotals(sessionId);
           }
         })();
         fileDbWriteMs += performance.now() - writeStartedAt;
@@ -551,7 +587,6 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
               upsertSession(forkMeta, filePath, source);
               if (fork.turns.length > 0) {
                 forkChangedTurns = insertTurns(fork.turns, source);
-                updateSessionTotals(forkSessionId);
               }
               if (fork.events.length > 0) {
                 insertScannerEvents(fork.events, source);
@@ -559,6 +594,14 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
               if (fork.messages.length > 0 || fork.orphanedToolResults?.size) {
                 insertMessages(fork.messages, fork.orphanedToolResults);
                 updateSessionMessageCounts(forkSessionId);
+              }
+              if (
+                fork.turns.length > 0 ||
+                fork.events.length > 0 ||
+                fork.messages.length > 0 ||
+                fork.orphanedToolResults?.size
+              ) {
+                updateSessionTotals(forkSessionId);
               }
               // No watermark — shared file, one watermark for the whole file
             })();
@@ -576,7 +619,12 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
         // Advance the file watermark only after the main session and all forks
         // are durable. A crash before this point leaves the watermark unmoved
         // and the next scan reprocesses the file idempotently.
-        writeFileWatermark(filePath, result.newByteOffset, fileMeta.sessionId);
+        writeFileWatermark(
+          filePath,
+          result.newByteOffset,
+          fileMeta.sessionId,
+          result.parserState,
+        );
 
         // Archive raw file for 100% recall
         const archiveStartedAt = performance.now();

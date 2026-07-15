@@ -33,8 +33,11 @@ import { closeDb, getDb } from "../db/schema.js";
 import type { ParsedMessage } from "../targets/types.js";
 import {
   insertMessages,
+  readFileWatermark,
+  resetFileForReparse,
   shouldResetWatermark,
   upsertSession,
+  writeFileWatermark,
 } from "./store.js";
 
 function makeAssistantToolMessage(args: {
@@ -95,6 +98,9 @@ afterAll(() => {
 
 beforeEach(() => {
   const db = getDb();
+  db.prepare("DELETE FROM scanner_file_watermarks").run();
+  db.prepare("DELETE FROM scanner_turns").run();
+  db.prepare("DELETE FROM scanner_events").run();
   db.prepare("DELETE FROM tool_calls").run();
   db.prepare("DELETE FROM messages").run();
   db.prepare("DELETE FROM session_repositories").run();
@@ -127,6 +133,139 @@ describe("shouldResetWatermark", () => {
     // size alone. Documented in the function comment; would need an
     // inode/mtime check to catch.
     expect(shouldResetWatermark(100, 100)).toBe(false);
+  });
+});
+
+describe("file watermark parser state", () => {
+  it("writes the offset and parser state in the same checkpoint", () => {
+    const filePath = path.join(config.dataDir, "stateful-session.jsonl");
+    const parserState = {
+      pendingToolCalls: [
+        {
+          callId: "call-1",
+          name: "exec_command",
+          arguments: '{"cmd":"pwd"}',
+        },
+      ],
+      pendingAssistantContent: "working",
+    };
+
+    writeFileWatermark(filePath, 123, "session-1", parserState);
+
+    expect(readFileWatermark(filePath)).toEqual({
+      byteOffset: 123,
+      sessionId: "session-1",
+      parserState,
+    });
+  });
+
+  it("treats malformed persisted parser state as absent", () => {
+    const filePath = path.join(config.dataDir, "malformed-state.jsonl");
+    getDb()
+      .prepare(
+        `INSERT INTO scanner_file_watermarks (
+           file_path, byte_offset, last_scanned_ms, session_id, parser_state
+         ) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(filePath, 456, 1, "session-2", "{not-json");
+
+    expect(readFileWatermark(filePath)).toEqual({
+      byteOffset: 456,
+      sessionId: "session-2",
+      parserState: undefined,
+    });
+  });
+
+  it("does not advance the offset when parser state serialization fails", () => {
+    const filePath = path.join(config.dataDir, "circular-state.jsonl");
+    const previousState = { pendingToolCalls: ["call-1"] };
+    writeFileWatermark(filePath, 100, "session-3", previousState);
+
+    const circularState: { self?: unknown } = {};
+    circularState.self = circularState;
+
+    expect(() =>
+      writeFileWatermark(filePath, 200, "session-3", circularState),
+    ).toThrow(/circular/i);
+    expect(readFileWatermark(filePath)).toEqual({
+      byteOffset: 100,
+      sessionId: "session-3",
+      parserState: previousState,
+    });
+  });
+
+  it("clears parser state when the next checkpoint omits it", () => {
+    const filePath = path.join(config.dataDir, "cleared-state.jsonl");
+    writeFileWatermark(filePath, 100, "session-4", {
+      pendingToolCalls: ["call-1"],
+    });
+
+    writeFileWatermark(filePath, 200, "session-4");
+
+    expect(readFileWatermark(filePath)).toEqual({
+      byteOffset: 200,
+      sessionId: "session-4",
+      parserState: undefined,
+    });
+  });
+
+  it("rolls back the complete reparse reset when a detail deletion fails", () => {
+    const db = getDb();
+    const sessionId = "atomic-reset-session";
+    const filePath = path.join(config.dataDir, "atomic-reset.jsonl");
+    upsertSession({ sessionId, startedAtMs: 1 }, filePath, "codex");
+    insertMessages([
+      makeAssistantToolMessage({
+        sessionId,
+        inputJson: JSON.stringify({ cmd: "pwd" }),
+      }),
+    ]);
+    db.prepare(
+      `INSERT INTO scanner_turns (
+         session_id, source, turn_index, timestamp_ms, sync_id
+       ) VALUES (?, ?, ?, ?, ?)`,
+    ).run(sessionId, "codex", 0, 1, "turn-sync-id");
+    db.prepare(
+      `INSERT INTO scanner_events (
+         session_id, source, event_index, event_type, timestamp_ms, sync_id
+       ) VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(sessionId, "codex", 0, "tool_call", 1, "event-sync-id");
+    writeFileWatermark(filePath, 123, sessionId, { schemaVersion: 1 });
+    db.exec(`
+      CREATE TRIGGER fail_atomic_reset_message_delete
+      BEFORE DELETE ON messages
+      BEGIN
+        SELECT RAISE(ABORT, 'forced reset failure');
+      END
+    `);
+
+    try {
+      expect(() => resetFileForReparse(filePath, sessionId)).toThrow(
+        /forced reset failure/,
+      );
+
+      expect(readFileWatermark(filePath)).toEqual({
+        byteOffset: 123,
+        sessionId,
+        parserState: { schemaVersion: 1 },
+      });
+      for (const table of [
+        "scanner_turns",
+        "scanner_events",
+        "messages",
+        "tool_calls",
+      ]) {
+        expect(
+          db
+            .prepare(
+              `SELECT COUNT(*) AS count FROM ${table} WHERE session_id = ?`,
+            )
+            .get(sessionId),
+        ).toEqual({ count: 1 });
+      }
+    } finally {
+      db.exec("DROP TRIGGER IF EXISTS fail_atomic_reset_message_delete");
+    }
   });
 });
 

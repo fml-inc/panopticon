@@ -2162,6 +2162,49 @@ describe("runMigrations — existing DB", () => {
     ]);
   });
 
+  it("adds parser state to scanner file watermarks without changing checkpoints", () => {
+    const db = createExistingDb();
+    db.exec(`
+      CREATE TABLE scanner_file_watermarks (
+        file_path TEXT PRIMARY KEY,
+        byte_offset INTEGER NOT NULL DEFAULT 0,
+        last_scanned_ms INTEGER NOT NULL,
+        archived_size INTEGER DEFAULT 0,
+        session_id TEXT
+      )
+    `);
+    db.prepare(
+      `INSERT INTO scanner_file_watermarks (
+         file_path, byte_offset, last_scanned_ms, archived_size, session_id
+       ) VALUES (?, ?, ?, ?, ?)`,
+    ).run("/tmp/session.jsonl", 42, 1000, 12, "session-1");
+
+    const migration = MIGRATIONS.find((entry) => entry.id === 29);
+    expect(migration).toBeDefined();
+    runMigrations(db, [migration!]);
+
+    const columns = db
+      .prepare("PRAGMA table_info(scanner_file_watermarks)")
+      .all() as Array<{ name: string }>;
+    expect(columns.map((column) => column.name)).toContain("parser_state");
+    expect(
+      db
+        .prepare(
+          `SELECT byte_offset, last_scanned_ms, archived_size, session_id,
+                  parser_state
+             FROM scanner_file_watermarks
+            WHERE file_path = ?`,
+        )
+        .get("/tmp/session.jsonl"),
+    ).toEqual({
+      byte_offset: 42,
+      last_scanned_ms: 1000,
+      archived_size: 12,
+      session_id: "session-1",
+      parser_state: null,
+    });
+  });
+
   it("runs up() function migration", () => {
     const db = createExistingDb();
     db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");

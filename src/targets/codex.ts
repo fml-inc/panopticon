@@ -87,6 +87,321 @@ const CODEX_DIR =
 const CODEX_HOOKS_JSON = path.join(CODEX_DIR, "hooks.json");
 const CODEX_SKILLS_DIR = path.join(CODEX_DIR, "skills");
 
+interface CodexToolResult {
+  contentLength: number;
+  contentRaw: string;
+  timestampMs?: number;
+}
+
+interface CodexPendingWebSearch {
+  callId?: string;
+  query?: string;
+  action?: Record<string, unknown>;
+}
+
+/** JSON-only checkpoint carried between incremental reads of one JSONL file. */
+interface CodexIncrementalStateV1 {
+  schemaVersion: 1;
+  meta?: NonNullable<ParseResult["meta"]>;
+  currentModel?: string;
+  firstPrompt?: string;
+  nextTurnIndex: number;
+  nextMessageOrdinal: number;
+  nextEventIndex: number;
+  pendingToolCalls: ParsedToolCall[];
+  pendingAssistantContent: string;
+  pendingAssistantHasThinking: boolean;
+  pendingAssistantThinkingContent: string[];
+  toolResultsByCallId: Record<string, CodexToolResult>;
+  toolNamesByCallId: Record<string, string>;
+  recentCompletedToolCallIds: string[];
+  pendingWebSearches: CodexPendingWebSearch[];
+  nextSyntheticToolCallIndex: number;
+}
+
+const MAX_UNMATCHED_TOOL_RESULTS = 128;
+const MAX_UNMATCHED_TOOL_RESULT_CHARACTERS = 4 * 1024 * 1024;
+const MAX_RETAINED_TOOL_RESULTS = 8192;
+const MAX_RETAINED_TOOL_RESULT_CHARACTERS = 8 * 1024 * 1024;
+const MAX_RECENT_COMPLETED_TOOL_CALLS = 256;
+const MAX_RETAINED_TOOL_NAMES = 8192;
+const MAX_RETAINED_TOOL_NAME_CHARACTERS = 1024 * 1024;
+const MAX_PENDING_TOOL_CALLS = 8192;
+const MAX_PENDING_TOOL_CALL_CHARACTERS = 4 * 1024 * 1024;
+const MAX_PENDING_WEB_SEARCHES = 256;
+const MAX_PENDING_WEB_SEARCH_CHARACTERS = 1024 * 1024;
+const MAX_PENDING_ASSISTANT_CHARACTERS = 4 * 1024 * 1024;
+const MAX_PENDING_THINKING_ITEMS = 1024;
+const MAX_PENDING_THINKING_CHARACTERS = 1024 * 1024;
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function isOptionalNumber(value: unknown): boolean {
+  return value === undefined || typeof value === "number";
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isCodexToolResult(value: unknown): value is CodexToolResult {
+  const result = asRecord(value);
+  return (
+    result !== undefined &&
+    typeof result.contentLength === "number" &&
+    typeof result.contentRaw === "string" &&
+    isOptionalNumber(result.timestampMs)
+  );
+}
+
+function isParsedToolCall(value: unknown): value is ParsedToolCall {
+  const call = asRecord(value);
+  return (
+    call !== undefined &&
+    typeof call.toolUseId === "string" &&
+    typeof call.toolName === "string" &&
+    typeof call.category === "string" &&
+    isOptionalString(call.inputJson) &&
+    isOptionalString(call.skillName) &&
+    isOptionalString(call.subagentSessionId) &&
+    isOptionalNumber(call.timestampMs)
+  );
+}
+
+function isCodexSessionMeta(value: unknown): boolean {
+  if (value === undefined) return true;
+  const meta = asRecord(value);
+  return (
+    meta !== undefined &&
+    typeof meta.sessionId === "string" &&
+    isOptionalString(meta.parentSessionId) &&
+    isOptionalString(meta.relationshipType) &&
+    isOptionalString(meta.model) &&
+    isOptionalString(meta.cwd) &&
+    isOptionalString(meta.cliVersion) &&
+    isOptionalNumber(meta.startedAtMs) &&
+    isOptionalString(meta.firstPrompt)
+  );
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  const record = asRecord(value);
+  return (
+    record !== undefined &&
+    Object.values(record).every((entry) => typeof entry === "string")
+  );
+}
+
+function isToolResultRecord(
+  value: unknown,
+): value is Record<string, CodexToolResult> {
+  const record = asRecord(value);
+  return record !== undefined && Object.values(record).every(isCodexToolResult);
+}
+
+function isPendingWebSearch(value: unknown): value is CodexPendingWebSearch {
+  const search = asRecord(value);
+  return (
+    search !== undefined &&
+    isOptionalString(search.callId) &&
+    isOptionalString(search.query) &&
+    (search.action === undefined || asRecord(search.action) !== undefined)
+  );
+}
+
+function isCodexIncrementalState(
+  value: unknown,
+): value is CodexIncrementalStateV1 {
+  const state = asRecord(value);
+  return (
+    state !== undefined &&
+    state.schemaVersion === 1 &&
+    isCodexSessionMeta(state.meta) &&
+    isOptionalString(state.currentModel) &&
+    isOptionalString(state.firstPrompt) &&
+    isNonNegativeInteger(state.nextTurnIndex) &&
+    isNonNegativeInteger(state.nextMessageOrdinal) &&
+    isNonNegativeInteger(state.nextEventIndex) &&
+    Array.isArray(state.pendingToolCalls) &&
+    state.pendingToolCalls.every(isParsedToolCall) &&
+    typeof state.pendingAssistantContent === "string" &&
+    typeof state.pendingAssistantHasThinking === "boolean" &&
+    Array.isArray(state.pendingAssistantThinkingContent) &&
+    state.pendingAssistantThinkingContent.every(
+      (entry) => typeof entry === "string",
+    ) &&
+    isToolResultRecord(state.toolResultsByCallId) &&
+    isStringRecord(state.toolNamesByCallId) &&
+    Array.isArray(state.recentCompletedToolCallIds) &&
+    state.recentCompletedToolCallIds.every(
+      (entry) => typeof entry === "string",
+    ) &&
+    Array.isArray(state.pendingWebSearches) &&
+    state.pendingWebSearches.every(isPendingWebSearch) &&
+    isNonNegativeInteger(state.nextSyntheticToolCallIndex)
+  );
+}
+
+function createCodexIncrementalState(): CodexIncrementalStateV1 {
+  return {
+    schemaVersion: 1,
+    nextTurnIndex: 0,
+    nextMessageOrdinal: 0,
+    nextEventIndex: 0,
+    pendingToolCalls: [],
+    pendingAssistantContent: "",
+    pendingAssistantHasThinking: false,
+    pendingAssistantThinkingContent: [],
+    toolResultsByCallId: {},
+    toolNamesByCallId: {},
+    recentCompletedToolCallIds: [],
+    pendingWebSearches: [],
+    nextSyntheticToolCallIndex: 0,
+  };
+}
+
+function cloneCodexIncrementalState(
+  state: CodexIncrementalStateV1,
+): CodexIncrementalStateV1 {
+  return {
+    ...state,
+    meta: state.meta ? { ...state.meta } : undefined,
+    pendingToolCalls: state.pendingToolCalls.map((call) => ({ ...call })),
+    pendingAssistantThinkingContent: [...state.pendingAssistantThinkingContent],
+    toolResultsByCallId: Object.fromEntries(
+      Object.entries(state.toolResultsByCallId).map(([callId, result]) => [
+        callId,
+        { ...result },
+      ]),
+    ),
+    toolNamesByCallId: { ...state.toolNamesByCallId },
+    recentCompletedToolCallIds: [...state.recentCompletedToolCallIds],
+    pendingWebSearches: state.pendingWebSearches.map((search) => ({
+      ...search,
+      action: search.action ? { ...search.action } : undefined,
+    })),
+  };
+}
+
+function trimCodexIncrementalState(state: CodexIncrementalStateV1): void {
+  if (state.pendingAssistantContent.length > MAX_PENDING_ASSISTANT_CHARACTERS) {
+    state.pendingAssistantContent = state.pendingAssistantContent.slice(
+      -MAX_PENDING_ASSISTANT_CHARACTERS,
+    );
+  }
+
+  let thinkingCharacters = state.pendingAssistantThinkingContent.reduce(
+    (total, content) => total + content.length,
+    0,
+  );
+  while (
+    state.pendingAssistantThinkingContent.length > MAX_PENDING_THINKING_ITEMS ||
+    thinkingCharacters > MAX_PENDING_THINKING_CHARACTERS
+  ) {
+    const expired = state.pendingAssistantThinkingContent.shift();
+    if (expired === undefined) break;
+    thinkingCharacters -= expired.length;
+  }
+
+  let pendingToolCharacters = state.pendingToolCalls.reduce(
+    (total, call) =>
+      total +
+      call.toolUseId.length +
+      call.toolName.length +
+      (call.inputJson?.length ?? 0),
+    0,
+  );
+  while (
+    state.pendingToolCalls.length > MAX_PENDING_TOOL_CALLS ||
+    pendingToolCharacters > MAX_PENDING_TOOL_CALL_CHARACTERS
+  ) {
+    const expired = state.pendingToolCalls.shift();
+    if (!expired) break;
+    pendingToolCharacters -=
+      expired.toolUseId.length +
+      expired.toolName.length +
+      (expired.inputJson?.length ?? 0);
+    delete state.toolResultsByCallId[expired.toolUseId];
+  }
+
+  let pendingSearchCharacters = state.pendingWebSearches.reduce(
+    (total, search) => total + (stringifyValue(search)?.length ?? 0),
+    0,
+  );
+  while (
+    state.pendingWebSearches.length > MAX_PENDING_WEB_SEARCHES ||
+    pendingSearchCharacters > MAX_PENDING_WEB_SEARCH_CHARACTERS
+  ) {
+    const expired = state.pendingWebSearches.shift();
+    if (!expired) break;
+    pendingSearchCharacters -= stringifyValue(expired)?.length ?? 0;
+  }
+
+  const pendingCallIds = new Set(
+    state.pendingToolCalls.map((call) => call.toolUseId),
+  );
+  const retainedNameIds = Object.keys(state.toolNamesByCallId);
+  let retainedNameCharacters = retainedNameIds.reduce(
+    (total, callId) =>
+      total + callId.length + state.toolNamesByCallId[callId].length,
+    0,
+  );
+  while (
+    retainedNameIds.length > MAX_RETAINED_TOOL_NAMES ||
+    retainedNameCharacters > MAX_RETAINED_TOOL_NAME_CHARACTERS
+  ) {
+    const expiredIndex = retainedNameIds.findIndex(
+      (callId) => !pendingCallIds.has(callId),
+    );
+    if (expiredIndex < 0) break;
+    const [expiredCallId] = retainedNameIds.splice(expiredIndex, 1);
+    if (expiredCallId === undefined) break;
+    retainedNameCharacters -=
+      expiredCallId.length + state.toolNamesByCallId[expiredCallId].length;
+    delete state.toolNamesByCallId[expiredCallId];
+  }
+
+  const unmatchedResultIds = Object.keys(state.toolResultsByCallId).filter(
+    (callId) => !Object.hasOwn(state.toolNamesByCallId, callId),
+  );
+  let unmatchedResultCharacters = unmatchedResultIds.reduce(
+    (total, callId) => total + state.toolResultsByCallId[callId].contentLength,
+    0,
+  );
+  while (
+    unmatchedResultIds.length > MAX_UNMATCHED_TOOL_RESULTS ||
+    unmatchedResultCharacters > MAX_UNMATCHED_TOOL_RESULT_CHARACTERS
+  ) {
+    const expiredCallId = unmatchedResultIds.shift();
+    if (expiredCallId === undefined) break;
+    unmatchedResultCharacters -=
+      state.toolResultsByCallId[expiredCallId].contentLength;
+    delete state.toolResultsByCallId[expiredCallId];
+  }
+
+  const retainedResultIds = Object.keys(state.toolResultsByCallId);
+  let retainedResultCharacters = retainedResultIds.reduce(
+    (total, callId) => total + state.toolResultsByCallId[callId].contentLength,
+    0,
+  );
+  while (
+    retainedResultIds.length > MAX_RETAINED_TOOL_RESULTS ||
+    retainedResultCharacters > MAX_RETAINED_TOOL_RESULT_CHARACTERS
+  ) {
+    const expiredCallId = retainedResultIds.shift();
+    if (expiredCallId === undefined) break;
+    retainedResultCharacters -=
+      state.toolResultsByCallId[expiredCallId].contentLength;
+    delete state.toolResultsByCallId[expiredCallId];
+  }
+
+  state.recentCompletedToolCallIds = state.recentCompletedToolCallIds.slice(
+    -MAX_RECENT_COMPLETED_TOOL_CALLS,
+  );
+}
+
 // PascalCase event names matching the Codex hooks engine schema
 const HOOK_EVENTS = [
   "SessionStart",
@@ -745,6 +1060,7 @@ const codex: TargetAdapter = {
 
   scanner: {
     normalizeToolCategory: codexToolCategory,
+    validateParserState: isCodexIncrementalState,
     discover() {
       const sessionsDir = path.join(CODEX_DIR, "sessions");
       const files: { filePath: string }[] = [];
@@ -769,35 +1085,59 @@ const codex: TargetAdapter = {
       return files;
     },
 
-    parseFile(filePath: string, fromByteOffset: number): ParseResult | null {
+    parseFile(
+      filePath: string,
+      fromByteOffset: number,
+      parserState?: unknown,
+    ): ParseResult | null {
       const { lines, newByteOffset } = readNewLines(filePath, fromByteOffset);
       if (lines.length === 0) return null;
 
-      let meta: ParseResult["meta"];
+      const checkpoint =
+        fromByteOffset > 0 && isCodexIncrementalState(parserState)
+          ? cloneCodexIncrementalState(parserState)
+          : createCodexIncrementalState();
+
+      let meta: ParseResult["meta"] = checkpoint.meta;
       const turns: ParseResult["turns"] = [];
       const events: ParseResult["events"] = [];
       const messages: ParseResult["messages"] = [];
-      let turnIndex = 0;
-      let ordinal = 0;
-      let currentModel: string | undefined;
-      let firstPrompt: string | undefined;
+      let turnIndex = checkpoint.nextTurnIndex;
+      let ordinal = checkpoint.nextMessageOrdinal;
+      let nextEventIndex = checkpoint.nextEventIndex;
+      let currentModel = checkpoint.currentModel;
+      let firstPrompt = checkpoint.firstPrompt;
 
       // Collect tool calls and results keyed by call_id to match them up
-      let pendingToolCalls: ParsedToolCall[] = [];
-      let pendingAssistantContent = "";
-      let pendingAssistantHasThinking = false;
-      let pendingAssistantThinkingContent = new Set<string>();
-      const toolResultsByCallId = new Map<
-        string,
-        { contentLength: number; contentRaw: string; timestampMs?: number }
-      >();
-      const toolNamesByCallId = new Map<string, string>();
-      const pendingWebSearchEnds: Array<{
-        callId?: string;
-        query?: string;
-        action?: Record<string, unknown>;
-      }> = [];
-      let syntheticToolCallIndex = 0;
+      let pendingToolCalls = checkpoint.pendingToolCalls;
+      let pendingAssistantContent = checkpoint.pendingAssistantContent;
+      let pendingAssistantHasThinking = checkpoint.pendingAssistantHasThinking;
+      let pendingAssistantThinkingContent = new Set(
+        checkpoint.pendingAssistantThinkingContent,
+      );
+      const toolResultsByCallId = new Map<string, CodexToolResult>(
+        Object.entries(checkpoint.toolResultsByCallId),
+      );
+      const toolNamesByCallId = new Map(
+        Object.entries(checkpoint.toolNamesByCallId),
+      );
+      const pendingWebSearchEnds = checkpoint.pendingWebSearches;
+      let syntheticToolCallIndex = checkpoint.nextSyntheticToolCallIndex;
+      let recentCompletedToolCallIds = checkpoint.recentCompletedToolCallIds;
+      const storeToolResult = (
+        callId: string,
+        result: CodexToolResult,
+        overwrite: boolean,
+      ): void => {
+        const pending = pendingToolCalls.some(
+          (toolCall) => toolCall.toolUseId === callId,
+        );
+        const completed = recentCompletedToolCallIds.includes(callId);
+        const known = toolNamesByCallId.has(callId);
+        if (!pending && (completed || known)) return;
+        if (!overwrite && toolResultsByCallId.has(callId)) return;
+        toolResultsByCallId.set(callId, result);
+      };
 
       for (const line of lines) {
         let obj: Record<string, unknown>;
@@ -963,6 +1303,16 @@ const codex: TargetAdapter = {
               toolCalls: pendingToolCalls,
               toolResults,
             });
+            const completedToolCallIds = new Set([
+              ...recentCompletedToolCallIds,
+              ...pendingToolCalls.map((toolCall) => toolCall.toolUseId),
+            ]);
+            recentCompletedToolCallIds = [...completedToolCallIds].slice(
+              -MAX_RECENT_COMPLETED_TOOL_CALLS,
+            );
+            for (const toolCall of pendingToolCalls) {
+              toolResultsByCallId.delete(toolCall.toolUseId);
+            }
             pendingToolCalls = [];
             pendingAssistantContent = "";
             pendingAssistantHasThinking = false;
@@ -1102,16 +1452,16 @@ const codex: TargetAdapter = {
               success: payload.success,
               changes: payload.changes,
             });
-            if (
-              callId &&
-              structuredOutput &&
-              !toolResultsByCallId.has(callId)
-            ) {
-              toolResultsByCallId.set(callId, {
-                contentLength: structuredOutput.length,
-                contentRaw: structuredOutput,
-                timestampMs: tsMs,
-              });
+            if (callId && structuredOutput) {
+              storeToolResult(
+                callId,
+                {
+                  contentLength: structuredOutput.length,
+                  contentRaw: structuredOutput,
+                  timestampMs: tsMs,
+                },
+                false,
+              );
             }
             events.push({
               sessionId: sid,
@@ -1148,12 +1498,16 @@ const codex: TargetAdapter = {
                         payload.stderr.length > 0
                       ? payload.stderr
                       : undefined;
-            if (callId && toolOutput && !toolResultsByCallId.has(callId)) {
-              toolResultsByCallId.set(callId, {
-                contentLength: toolOutput.length,
-                contentRaw: toolOutput,
-                timestampMs: tsMs,
-              });
+            if (callId && toolOutput) {
+              storeToolResult(
+                callId,
+                {
+                  contentLength: toolOutput.length,
+                  contentRaw: toolOutput,
+                  timestampMs: tsMs,
+                },
+                false,
+              );
             }
             events.push({
               sessionId: sid,
@@ -1186,12 +1540,16 @@ const codex: TargetAdapter = {
                 ? invocation.tool
                 : undefined);
             const toolOutput = extractMcpResultText(payload.result);
-            if (callId && toolOutput && !toolResultsByCallId.has(callId)) {
-              toolResultsByCallId.set(callId, {
-                contentLength: toolOutput.length,
-                contentRaw: toolOutput,
-                timestampMs: tsMs,
-              });
+            if (callId && toolOutput) {
+              storeToolResult(
+                callId,
+                {
+                  contentLength: toolOutput.length,
+                  contentRaw: toolOutput,
+                  timestampMs: tsMs,
+                },
+                false,
+              );
             }
             events.push({
               sessionId: sid,
@@ -1343,11 +1701,15 @@ const codex: TargetAdapter = {
             const output = extractToolOutput(p);
 
             if (output) {
-              toolResultsByCallId.set(callId, {
-                contentLength: output.length,
-                contentRaw: output,
-                timestampMs: tsMs,
-              });
+              storeToolResult(
+                callId,
+                {
+                  contentLength: output.length,
+                  contentRaw: output,
+                  timestampMs: tsMs,
+                },
+                true,
+              );
             }
 
             events.push({
@@ -1361,13 +1723,46 @@ const codex: TargetAdapter = {
                 name: p?.name,
               },
             });
+            toolNamesByCallId.delete(callId);
           }
         }
       }
 
       if (meta && firstPrompt && !meta.firstPrompt)
         meta.firstPrompt = firstPrompt;
-      return { meta, turns, events, messages, newByteOffset };
+      for (const event of events) {
+        event.eventIndex = nextEventIndex++;
+      }
+
+      const nextState: CodexIncrementalStateV1 = {
+        schemaVersion: 1,
+        meta: meta ? { ...meta } : undefined,
+        currentModel,
+        firstPrompt,
+        nextTurnIndex: turnIndex,
+        nextMessageOrdinal: ordinal,
+        nextEventIndex,
+        pendingToolCalls,
+        pendingAssistantContent,
+        pendingAssistantHasThinking,
+        pendingAssistantThinkingContent: [...pendingAssistantThinkingContent],
+        toolResultsByCallId: Object.fromEntries(toolResultsByCallId),
+        toolNamesByCallId: Object.fromEntries(toolNamesByCallId),
+        recentCompletedToolCallIds,
+        pendingWebSearches: pendingWebSearchEnds,
+        nextSyntheticToolCallIndex: syntheticToolCallIndex,
+      };
+      trimCodexIncrementalState(nextState);
+
+      return {
+        meta,
+        turns,
+        events,
+        messages,
+        newByteOffset,
+        parserState: nextState,
+        absoluteIndices: true,
+      };
     },
   },
 };
