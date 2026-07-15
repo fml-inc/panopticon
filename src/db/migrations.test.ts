@@ -2205,6 +2205,467 @@ describe("runMigrations — existing DB", () => {
     });
   });
 
+  it("backfills ordered scanner models while preserving complementary models", () => {
+    const db = createExistingDb();
+    db.exec(`
+      CREATE TABLE sessions (
+        session_id TEXT PRIMARY KEY,
+        model TEXT,
+        models TEXT,
+        sync_seq INTEGER DEFAULT 0
+      );
+      CREATE TABLE scanner_turns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        model TEXT
+      );
+    `);
+    db.prepare(
+      `INSERT INTO sessions (session_id, model, models, sync_seq)
+       VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?)`,
+    ).run(
+      "repair",
+      "otel-model",
+      " hook-model,scanner-two,hook-model ",
+      7,
+      "unchanged",
+      "scanner-two",
+      "scanner-one,scanner-two,hook-model",
+      5,
+      "no-scanner",
+      "hook-only",
+      "hook-only",
+      3,
+      "blank-scanner",
+      "hook-only",
+      " hook-only ",
+      4,
+    );
+    const insertTurn = db.prepare(
+      `INSERT INTO scanner_turns
+         (session_id, turn_index, timestamp_ms, model)
+       VALUES (?, ?, ?, ?)`,
+    );
+    insertTurn.run("repair", 2, 100, "scanner-two");
+    insertTurn.run("repair", 0, 300, " scanner-one ");
+    insertTurn.run("repair", 1, 200, "scanner-two");
+    insertTurn.run("unchanged", 1, 200, "scanner-two");
+    insertTurn.run("unchanged", 0, 100, "scanner-one");
+    insertTurn.run("blank-scanner", 0, 100, "   ");
+
+    const migration = MIGRATIONS.find((entry) => entry.id === 30);
+    expect(migration).toBeDefined();
+    runMigrations(db, [migration!]);
+
+    const rows = db
+      .prepare(
+        "SELECT session_id, models, sync_seq FROM sessions ORDER BY session_id",
+      )
+      .all() as Array<{
+      session_id: string;
+      models: string;
+      sync_seq: number;
+    }>;
+    expect(rows).toEqual([
+      {
+        session_id: "blank-scanner",
+        models: " hook-only ",
+        sync_seq: 4,
+      },
+      { session_id: "no-scanner", models: "hook-only", sync_seq: 3 },
+      {
+        session_id: "repair",
+        models: "scanner-one,scanner-two,hook-model,otel-model",
+        sync_seq: 8,
+      },
+      {
+        session_id: "unchanged",
+        models: "scanner-one,scanner-two,hook-model",
+        sync_seq: 5,
+      },
+    ]);
+
+    migration!.up!(db);
+    expect(
+      db
+        .prepare(
+          "SELECT session_id, models, sync_seq FROM sessions ORDER BY session_id",
+        )
+        .all(),
+    ).toEqual(rows);
+  });
+
+  it("repairs positional reparse shifts without touching valid rows", () => {
+    const db = createExistingDb();
+    db.exec(`
+      CREATE TABLE user_config_snapshots (
+        id INTEGER PRIMARY KEY,
+        device_name TEXT NOT NULL,
+        target TEXT NOT NULL,
+        snapshot_at_ms INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        permissions JSON NOT NULL,
+        enabled_plugins JSON NOT NULL,
+        hooks JSON NOT NULL,
+        commands JSON NOT NULL,
+        rules JSON NOT NULL,
+        skills JSON NOT NULL,
+        plugin_hooks JSON NOT NULL,
+        panopticon_allowed JSON NOT NULL,
+        panopticon_approvals JSON NOT NULL,
+        memory_files JSON NOT NULL
+      );
+      CREATE TABLE hook_events (
+        id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        tool_result_stdout TEXT,
+        tool_result_stderr TEXT,
+        tool_result_interrupted INTEGER,
+        tool_result_exit_code INTEGER,
+        tool_result_status TEXT,
+        tool_result_is_error INTEGER,
+        tool_result_error TEXT,
+        target TEXT,
+        sync_id TEXT
+      );
+      CREATE TABLE watermarks (
+        key TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+      );
+      CREATE TABLE target_session_sync (
+        session_id TEXT NOT NULL,
+        target TEXT NOT NULL,
+        sync_seq INTEGER DEFAULT 0,
+        synced_seq INTEGER DEFAULT 0,
+        wm_hook_events INTEGER DEFAULT 0,
+        PRIMARY KEY (session_id, target)
+      );
+    `);
+
+    const originalConfig = {
+      target: "codex",
+      snapshotAtMs: 1_789_000_000_123,
+      contentHash: "a".repeat(64),
+      permissions: '{"allow":["Read"]}',
+      enabledPlugins: '["plugin-a"]',
+      hooks: '[{"event":"Stop"}]',
+      commands: '["command-a"]',
+      rules: '["rule-a"]',
+      skills: '["skill-a"]',
+      pluginHooks: '["plugin-hook-a"]',
+      panopticonAllowed: '{"allow":["safe"]}',
+      panopticonApprovals: '{"approved":["once"]}',
+      memoryFiles: '{"project":{"MEMORY.md":"notes"}}',
+    };
+    db.prepare(
+      `INSERT INTO user_config_snapshots
+         (id, device_name, target, snapshot_at_ms, content_hash, permissions,
+          enabled_plugins, hooks, commands, rules, skills, plugin_hooks,
+          panopticon_allowed, panopticon_approvals, memory_files)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      1,
+      "device-a",
+      String(originalConfig.snapshotAtMs),
+      originalConfig.contentHash,
+      originalConfig.permissions,
+      originalConfig.enabledPlugins,
+      originalConfig.hooks,
+      originalConfig.commands,
+      originalConfig.rules,
+      originalConfig.skills,
+      originalConfig.pluginHooks,
+      originalConfig.panopticonAllowed,
+      originalConfig.panopticonApprovals,
+      originalConfig.memoryFiles,
+      originalConfig.target,
+    );
+    db.prepare(
+      `INSERT INTO user_config_snapshots
+         (id, device_name, target, snapshot_at_ms, content_hash, permissions,
+          enabled_plugins, hooks, commands, rules, skills, plugin_hooks,
+          panopticon_allowed, panopticon_approvals, memory_files)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      2,
+      "device-valid",
+      "pi",
+      1_789_000_000_456,
+      "b".repeat(64),
+      "{}",
+      "[]",
+      "[]",
+      "[]",
+      "[]",
+      "[]",
+      "[]",
+      "null",
+      "null",
+      "{}",
+    );
+    db.exec(`
+      INSERT INTO watermarks (key, value) VALUES
+        ('user_config_snapshots:fml', 99),
+        ('user_config_snapshots:self-hosted-demo', 0),
+        ('repo_config_snapshots:fml', 99)
+    `);
+
+    db.prepare(
+      `INSERT INTO hook_events
+         (id, session_id, tool_result_stdout, tool_result_stderr,
+          tool_result_interrupted, tool_result_exit_code, tool_result_status,
+          tool_result_is_error, tool_result_error, target, sync_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      1,
+      "shifted-session",
+      "codex",
+      "0123456789abcdef",
+      "original stdout",
+      "original stderr",
+      1,
+      17,
+      "ok-status",
+      0,
+      "original error",
+    );
+    db.prepare(
+      `INSERT INTO hook_events
+         (id, session_id, tool_result_stdout, tool_result_stderr,
+          tool_result_interrupted, tool_result_exit_code, tool_result_status,
+          tool_result_is_error, tool_result_error, target, sync_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+              (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      2,
+      "valid-session",
+      "valid stdout",
+      "valid stderr",
+      1,
+      2,
+      "failed",
+      1,
+      "valid error",
+      "codex",
+      "fedcba9876543210",
+      3,
+      "nonhex-session",
+      "codex",
+      "not-a-sync-id",
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      4,
+      "lookalike-session",
+      "codex",
+      "0011223344556677",
+      1,
+      2,
+      "complete",
+      0,
+      "valid current error",
+      null,
+      null,
+    );
+    db.exec(`
+      INSERT INTO target_session_sync
+        (session_id, target, wm_hook_events, sync_seq, synced_seq)
+      VALUES
+        ('shifted-session', 'fml', 99, 7, 7),
+        ('shifted-session', 'backup', 0, 2, 2),
+        ('valid-session', 'fml', 99, 4, 4),
+        ('nonhex-session', 'fml', 99, 4, 4),
+        ('lookalike-session', 'fml', 99, 4, 4)
+    `);
+
+    const migration = MIGRATIONS.find((entry) => entry.id === 31);
+    expect(migration).toBeDefined();
+    runMigrations(db, [migration!]);
+
+    expect(
+      db
+        .prepare(
+          `SELECT target, snapshot_at_ms, content_hash, permissions,
+                  enabled_plugins, hooks, commands, rules, skills,
+                  plugin_hooks, panopticon_allowed, panopticon_approvals,
+                  memory_files, TYPEOF(snapshot_at_ms) AS timestamp_type
+             FROM user_config_snapshots WHERE id = 1`,
+        )
+        .get(),
+    ).toEqual({
+      target: originalConfig.target,
+      snapshot_at_ms: originalConfig.snapshotAtMs,
+      content_hash: originalConfig.contentHash,
+      permissions: originalConfig.permissions,
+      enabled_plugins: originalConfig.enabledPlugins,
+      hooks: originalConfig.hooks,
+      commands: originalConfig.commands,
+      rules: originalConfig.rules,
+      skills: originalConfig.skills,
+      plugin_hooks: originalConfig.pluginHooks,
+      panopticon_allowed: originalConfig.panopticonAllowed,
+      panopticon_approvals: originalConfig.panopticonApprovals,
+      memory_files: originalConfig.memoryFiles,
+      timestamp_type: "integer",
+    });
+
+    const watermarkRows = db
+      .prepare("SELECT key, value FROM watermarks ORDER BY key")
+      .all();
+    expect(watermarkRows).toEqual([
+      { key: "repo_config_snapshots:fml", value: 99 },
+      { key: "user_config_snapshots:fml", value: 0 },
+      { key: "user_config_snapshots:self-hosted-demo", value: 0 },
+    ]);
+
+    const hookRows = db
+      .prepare(
+        `SELECT id, session_id, tool_result_stdout, tool_result_stderr,
+                tool_result_interrupted, tool_result_exit_code,
+                tool_result_status, tool_result_is_error, tool_result_error,
+                target, sync_id
+           FROM hook_events ORDER BY id`,
+      )
+      .all();
+    expect(hookRows).toEqual([
+      {
+        id: 1,
+        session_id: "shifted-session",
+        tool_result_stdout: "original stdout",
+        tool_result_stderr: "original stderr",
+        tool_result_interrupted: 1,
+        tool_result_exit_code: 17,
+        tool_result_status: "ok-status",
+        tool_result_is_error: 0,
+        tool_result_error: "original error",
+        target: "codex",
+        sync_id: "0123456789abcdef",
+      },
+      {
+        id: 2,
+        session_id: "valid-session",
+        tool_result_stdout: "valid stdout",
+        tool_result_stderr: "valid stderr",
+        tool_result_interrupted: 1,
+        tool_result_exit_code: 2,
+        tool_result_status: "failed",
+        tool_result_is_error: 1,
+        tool_result_error: "valid error",
+        target: "codex",
+        sync_id: "fedcba9876543210",
+      },
+      {
+        id: 3,
+        session_id: "nonhex-session",
+        tool_result_stdout: "codex",
+        tool_result_stderr: "not-a-sync-id",
+        tool_result_interrupted: null,
+        tool_result_exit_code: null,
+        tool_result_status: null,
+        tool_result_is_error: null,
+        tool_result_error: null,
+        target: null,
+        sync_id: null,
+      },
+      {
+        id: 4,
+        session_id: "lookalike-session",
+        tool_result_stdout: "codex",
+        tool_result_stderr: "0011223344556677",
+        tool_result_interrupted: 1,
+        tool_result_exit_code: 2,
+        tool_result_status: "complete",
+        tool_result_is_error: 0,
+        tool_result_error: "valid current error",
+        target: null,
+        sync_id: null,
+      },
+    ]);
+
+    const targetSyncRows = db
+      .prepare(
+        `SELECT session_id, target, wm_hook_events, sync_seq, synced_seq
+           FROM target_session_sync
+          ORDER BY session_id, target`,
+      )
+      .all();
+    expect(targetSyncRows).toEqual([
+      {
+        session_id: "lookalike-session",
+        target: "fml",
+        wm_hook_events: 99,
+        sync_seq: 4,
+        synced_seq: 4,
+      },
+      {
+        session_id: "nonhex-session",
+        target: "fml",
+        wm_hook_events: 99,
+        sync_seq: 4,
+        synced_seq: 4,
+      },
+      {
+        session_id: "shifted-session",
+        target: "backup",
+        wm_hook_events: 0,
+        sync_seq: 2,
+        synced_seq: 1,
+      },
+      {
+        session_id: "shifted-session",
+        target: "fml",
+        wm_hook_events: 0,
+        sync_seq: 7,
+        synced_seq: 6,
+      },
+      {
+        session_id: "valid-session",
+        target: "fml",
+        wm_hook_events: 99,
+        sync_seq: 4,
+        synced_seq: 4,
+      },
+    ]);
+
+    const validConfigBefore = db
+      .prepare("SELECT * FROM user_config_snapshots WHERE id = 2")
+      .get();
+    migration!.up!(db);
+    expect(
+      db.prepare("SELECT * FROM user_config_snapshots WHERE id = 2").get(),
+    ).toEqual(validConfigBefore);
+    expect(
+      db
+        .prepare(
+          `SELECT id, session_id, tool_result_stdout, tool_result_stderr,
+                  tool_result_interrupted, tool_result_exit_code,
+                  tool_result_status, tool_result_is_error, tool_result_error,
+                  target, sync_id
+             FROM hook_events ORDER BY id`,
+        )
+        .all(),
+    ).toEqual(hookRows);
+    expect(
+      db.prepare("SELECT key, value FROM watermarks ORDER BY key").all(),
+    ).toEqual(watermarkRows);
+    expect(
+      db
+        .prepare(
+          `SELECT session_id, target, wm_hook_events, sync_seq, synced_seq
+             FROM target_session_sync
+            ORDER BY session_id, target`,
+        )
+        .all(),
+    ).toEqual(targetSyncRows);
+  });
+
   it("runs up() function migration", () => {
     const db = createExistingDb();
     db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");

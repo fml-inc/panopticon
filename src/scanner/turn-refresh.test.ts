@@ -280,4 +280,47 @@ describe("insertTurns refresh on conflict", () => {
     // sync_seq must not advance: an unchanged re-snapshot is not a resync.
     expect(readSeq()).toBe(seqAfterFirst);
   });
+
+  it("projects scanner models in first-turn order without dropping complementary models", () => {
+    const db = getDb();
+    const sessionId = "ordered-model-session";
+    upsertSession({ sessionId }, "/tmp/session.jsonl", "codex");
+    db.prepare(
+      `UPDATE sessions
+          SET model = ?, models = ?
+        WHERE session_id = ?`,
+    ).run("otel-model", " hook-model,scanner-two,hook-model ", sessionId);
+
+    insertTurns(
+      [
+        { ...turn(0, "user"), sessionId, model: " scanner-one " },
+        { ...turn(1, "assistant"), sessionId, model: undefined },
+        { ...turn(2, "user"), sessionId, model: "scanner-two" },
+        { ...turn(3, "assistant"), sessionId, model: "scanner-one" },
+        { ...turn(4, "assistant"), sessionId, model: "   " },
+      ],
+      "codex",
+    );
+
+    const seqBefore = (
+      db
+        .prepare("SELECT sync_seq FROM sessions WHERE session_id = ?")
+        .get(sessionId) as { sync_seq: number }
+    ).sync_seq;
+    updateSessionTotals(sessionId);
+
+    const firstProjection = db
+      .prepare("SELECT models, sync_seq FROM sessions WHERE session_id = ?")
+      .get(sessionId) as { models: string; sync_seq: number };
+    expect(firstProjection.models).toBe(
+      "scanner-one,scanner-two,hook-model,otel-model",
+    );
+    expect(firstProjection.sync_seq).toBe(seqBefore + 1);
+
+    updateSessionTotals(sessionId);
+    const unchanged = db
+      .prepare("SELECT models, sync_seq FROM sessions WHERE session_id = ?")
+      .get(sessionId) as { models: string; sync_seq: number };
+    expect(unchanged).toEqual(firstProjection);
+  });
 });

@@ -1,6 +1,7 @@
 import path from "node:path";
 import { refreshIfStale } from "../db/pricing.js";
 import { getDb } from "../db/schema.js";
+import { mergeSessionModels } from "../db/session-models.js";
 import {
   upsertSessionCwd,
   upsertSessionRepository,
@@ -568,7 +569,8 @@ export function updateSessionTotals(sessionId: string): void {
       `SELECT total_input_tokens AS i, total_output_tokens AS o,
               total_cache_read_tokens AS cr, total_cache_creation_tokens AS cc,
               total_reasoning_tokens AS rt, turn_count AS tc,
-              tool_counts AS tj, event_type_counts AS ej
+              tool_counts AS tj, event_type_counts AS ej,
+              model, models
          FROM sessions WHERE session_id = ?`,
     )
     .get(sessionId) as
@@ -581,8 +583,27 @@ export function updateSessionTotals(sessionId: string): void {
         tc: number;
         tj: string | null;
         ej: string | null;
+        model: string | null;
+        models: string | null;
       }
     | undefined;
+
+  const scannerModels = (
+    db
+      .prepare(
+        `SELECT model
+           FROM scanner_turns
+          WHERE session_id = ?
+            AND model IS NOT NULL
+            AND TRIM(model) != ''
+          ORDER BY turn_index ASC, timestamp_ms ASC, id ASC`,
+      )
+      .all(sessionId) as Array<{ model: string }>
+  ).map((row) => row.model);
+  const newModels = mergeSessionModels(scannerModels, [
+    before?.models,
+    before?.model,
+  ]);
 
   db.prepare(UPDATE_TOTALS_SQL).run(
     sessionId,
@@ -652,26 +673,33 @@ export function updateSessionTotals(sessionId: string): void {
     before.rt !== after.rt ||
     before.tc !== after.tc ||
     (before.tj ?? null) !== newToolCountsJson ||
-    (before.ej ?? null) !== newEventCountsJson;
+    (before.ej ?? null) !== newEventCountsJson ||
+    (before.models ?? null) !== newModels;
 
   if (hasCounts) {
-    // Persist counts; advance sync_seq only when a synced column changed.
+    // Persist the scanner projections; advance sync_seq only when a synced
+    // column changed.
     db.prepare(
       changed
         ? `UPDATE sessions
-             SET tool_counts = ?, event_type_counts = ?,
+             SET tool_counts = ?, event_type_counts = ?, models = ?,
                  sync_seq = COALESCE(sync_seq, 0) + 1
              WHERE session_id = ?`
         : `UPDATE sessions
-             SET tool_counts = ?, event_type_counts = ?
+             SET tool_counts = ?, event_type_counts = ?, models = ?
              WHERE session_id = ?`,
-    ).run(newToolCountsJson, newEventCountsJson, sessionId);
-  } else if (changed) {
-    // No tool/event rows, but token totals changed (e.g. hermes's late
-    // aggregate update) — still mark the session for re-sync.
+    ).run(newToolCountsJson, newEventCountsJson, newModels, sessionId);
+  } else {
+    // No tool/event rows, but token totals or the model projection may have
+    // changed (for example hermes's late aggregate update). Persist models in
+    // either case and only mark the session for re-sync on an actual change.
     db.prepare(
-      "UPDATE sessions SET sync_seq = COALESCE(sync_seq, 0) + 1 WHERE session_id = ?",
-    ).run(sessionId);
+      changed
+        ? `UPDATE sessions
+             SET models = ?, sync_seq = COALESCE(sync_seq, 0) + 1
+             WHERE session_id = ?`
+        : "UPDATE sessions SET models = ? WHERE session_id = ?",
+    ).run(newModels, sessionId);
   }
   // Scanner produces token data that needs pricing for cost queries
   refreshIfStale().catch(() => {});
