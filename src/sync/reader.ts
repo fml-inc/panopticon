@@ -750,13 +750,11 @@ export function readSessionsByIds(sessionIds: string[]): SessionSyncRecord[] {
               s.total_input_tokens, s.total_output_tokens,
               s.total_cache_read_tokens, s.total_cache_creation_tokens,
               s.total_reasoning_tokens, s.turn_count, s.models,
-              ss.summary_text AS summary,
               s.tool_counts, s.hook_tool_counts, s.event_type_counts,
               s.hook_event_type_counts, s.sync_seq, s.project, s.machine,
               s.message_count, s.user_message_count, s.parent_session_id,
               s.relationship_type, s.is_automated, s.created_at
        FROM sessions s
-       LEFT JOIN session_summaries ss ON ss.session_id = s.session_id
        WHERE s.session_id IN (${placeholders})`,
     )
     .all(...sessionIds) as Array<{
@@ -774,7 +772,6 @@ export function readSessionsByIds(sessionIds: string[]): SessionSyncRecord[] {
     total_reasoning_tokens: number | null;
     turn_count: number | null;
     models: string | null;
-    summary: string | null;
     tool_counts: string | null;
     hook_tool_counts: string | null;
     event_type_counts: string | null;
@@ -854,7 +851,6 @@ export function readSessionsByIds(sessionIds: string[]): SessionSyncRecord[] {
     totalReasoningTokens: r.total_reasoning_tokens,
     turnCount: r.turn_count,
     models: r.models,
-    summary: r.summary,
     toolCounts: parseJsonObject(r.tool_counts) as Record<string, number>,
     hookToolCounts: parseJsonObject(r.hook_tool_counts) as Record<
       string,

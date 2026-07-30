@@ -342,12 +342,6 @@ function postedTablesFor(sessionId: string): string[] {
     .map(([, body]) => body.table);
 }
 
-function postedRowsForTable(table: string): unknown[] {
-  return mockedPostSync.mock.calls
-    .filter(([, body]) => body.table === table)
-    .flatMap(([, body]) => body.rows);
-}
-
 async function waitForPostedTable(table: string): Promise<void> {
   const deadline = Date.now() + 1_000;
   while (Date.now() < deadline) {
@@ -363,7 +357,7 @@ async function waitForPostedTable(table: string): Promise<void> {
 
 describe("createSyncLoop integration", () => {
   describe("Phase 1: session discovery", () => {
-    it("posts deterministic summaries on the sessions payload", async () => {
+    it("does not add deterministic summaries to the sessions payload", async () => {
       insertSession("with-repo", 1);
       insertSessionRepo("with-repo");
       insertSessionSummary("with-repo", "Deterministic sync summary.");
@@ -376,16 +370,11 @@ describe("createSyncLoop integration", () => {
       );
       expect(sessionCalls).toHaveLength(1);
 
-      const rows = sessionCalls[0][1].rows as Array<{
-        sessionId: string;
-        summary: string | null;
-      }>;
+      const rows = sessionCalls[0][1].rows as Array<{ sessionId: string }>;
       expect(rows).toEqual([
-        expect.objectContaining({
-          sessionId: "with-repo",
-          summary: "Deterministic sync summary.",
-        }),
+        expect.objectContaining({ sessionId: "with-repo" }),
       ]);
+      expect(rows[0]).not.toHaveProperty("summary");
     });
 
     it("posts new sessions with repo and records them as confirmed", async () => {
@@ -688,7 +677,7 @@ describe("createSyncLoop integration", () => {
   });
 
   describe("Phase 2: per-session data sync", () => {
-    it("posts session_derived_state bundles and advances derived_synced_seq", async () => {
+    it("does not upload client-derived session state", async () => {
       insertSession("s1", 1);
       insertSessionRepo("s1");
       insertSessionSummary("s1", "Derived summary text.");
@@ -703,32 +692,10 @@ describe("createSyncLoop integration", () => {
       await handle.runOnce();
 
       const tables = postedTablesFor("s1");
-      expect(tables).toContain("session_derived_state");
-
-      const derivedRows = postedRowsForTable("session_derived_state") as Array<{
-        sessionId: string;
-        summaries: Array<{
-          sessionSummaryKey: string;
-          summaryText: string | null;
-        }>;
-      }>;
-      expect(derivedRows).toEqual([
-        {
-          sessionId: "s1",
-          summaries: [
-            expect.objectContaining({
-              sessionSummaryKey: "summary:s1",
-              summaryText: "Derived summary text.",
-            }),
-          ],
-          enrichments: [],
-          memberships: [],
-          codeProvenance: [],
-        },
-      ]);
+      expect(tables).not.toContain("session_derived_state");
 
       expect(getTss("s1", "fml")).toMatchObject({
-        derived_synced_seq: 1,
+        derived_synced_seq: 0,
       });
     });
 

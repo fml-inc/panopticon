@@ -156,10 +156,7 @@ export function readSyncTargetLabel(targetName: string): string {
   const pendingState = readSyncPending(targetName);
   const rejectedSessions = pendingState.rejectedSessions;
   const pendingRows = Object.entries(pendingState.tables).reduce(
-    (sum, [table, value]) =>
-      table === "sessions" || table === "session_derived_state"
-        ? sum
-        : sum + value.pending,
+    (sum, [table, value]) => (table === "sessions" ? sum : sum + value.pending),
     0,
   );
   if (confirmed === 0) {

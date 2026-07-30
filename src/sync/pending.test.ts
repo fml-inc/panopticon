@@ -262,7 +262,7 @@ describe("readSyncPending", () => {
     expect(result.totalPending).toBe(1);
   });
 
-  it("counts derived session state that still needs sync", () => {
+  it("does not report local derived state as syncable", () => {
     insertConfirmedSession("fml", {
       derivedSyncSeq: 2,
       derivedSyncedSeq: 1,
@@ -271,12 +271,8 @@ describe("readSyncPending", () => {
 
     const result = readSyncPending("fml");
 
-    expect(result.tables.session_derived_state).toEqual({
-      total: 1,
-      synced: 0,
-      pending: 1,
-    });
-    expect(result.totalPending).toBe(1);
+    expect(result.tables.session_derived_state).toBeUndefined();
+    expect(result.totalPending).toBe(0);
   });
 
   it("counts non-session tables using global watermarks", () => {

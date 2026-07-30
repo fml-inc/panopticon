@@ -243,9 +243,6 @@ export interface SessionSyncRecord {
   totalReasoningTokens: number | null;
   turnCount: number | null;
   models: string | null;
-  // Sync compatibility field populated from deterministic session summaries
-  // until session_derived_state bundles are synced end-to-end.
-  summary: string | null;
   toolCounts: Record<string, number>;
   hookToolCounts: Record<string, number>;
   eventTypeCounts: Record<string, number>;

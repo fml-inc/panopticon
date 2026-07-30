@@ -144,30 +144,6 @@ export function readSyncPending(target: string): SyncPendingResult {
     rejectedSessions++;
   }
 
-  const derivedRows = db
-    .prepare(
-      `SELECT COUNT(*) AS total,
-              SUM(CASE
-                    WHEN COALESCE(sessions.derived_sync_seq, 0) > COALESCE(target_session_sync.derived_synced_seq, 0)
-                    THEN 1 ELSE 0
-                  END) AS pending
-       FROM target_session_sync
-       INNER JOIN sessions ON sessions.session_id = target_session_sync.session_id
-       WHERE target_session_sync.target = ?
-         AND target_session_sync.confirmed = 1
-         AND (
-           COALESCE(sessions.derived_sync_seq, 0) > 0
-           OR COALESCE(target_session_sync.derived_synced_seq, 0) > 0
-         )`,
-    )
-    .get(target) as { total: number; pending: number | null } | undefined;
-  addPendingTable(
-    pending,
-    "session_derived_state",
-    derivedRows?.total ?? 0,
-    derivedRows?.pending ?? 0,
-  );
-
   for (const desc of TABLE_SYNC_REGISTRY) {
     const wmCol = SESSION_WATERMARK_COLUMNS[desc.table];
     if (desc.sessionLinked && wmCol) {

@@ -523,10 +523,12 @@ describe("target_session_sync", () => {
       const ids = rows.map((r) => r.sessionId);
       expect(ids).toContain("sess-1");
       expect(ids).toContain("sess-2");
-      expect(rows.find((r) => r.sessionId === "sess-1")?.summary).toBe(
-        "Deterministic summary text.",
+      expect(rows.find((r) => r.sessionId === "sess-1")).not.toHaveProperty(
+        "summary",
       );
-      expect(rows.find((r) => r.sessionId === "sess-2")?.summary).toBeNull();
+      expect(rows.find((r) => r.sessionId === "sess-2")).not.toHaveProperty(
+        "summary",
+      );
     });
 
     it("readSessionsByIds returns empty for empty input", () => {

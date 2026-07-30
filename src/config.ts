@@ -190,10 +190,6 @@ export const config = {
   proxyHost: process.env.PANOPTICON_PROXY_HOST ?? "127.0.0.1",
   proxyPidFile: path.join(DATA_DIR, "proxy.pid"),
   proxyIdleSessionMs: 30 * 60 * 1000,
-  enableSessionSummaryEnrichment: envBool(
-    "PANOPTICON_ENABLE_SESSION_SUMMARY_ENRICHMENT",
-    true,
-  ),
   // Inject bounded recent-history context on SessionStart. Default on;
   // set the env var to a falsy value to disable the injection entirely.
   enableSessionStartHistoryInjection: envBool(
