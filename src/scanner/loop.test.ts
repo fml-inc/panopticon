@@ -130,10 +130,12 @@ import { captureException } from "../sentry.js";
 import { createScannerLoop, scanOnce } from "./loop.js";
 import {
   insertMessages,
+  insertScannerEvents,
   insertTurns,
   readFileWatermark,
   readKnownScannerFiles,
   readSessionIdByScannerFile,
+  updateSessionTotals,
   upsertSession,
   writeFileWatermark,
 } from "./store.js";
@@ -589,5 +591,103 @@ setTimeout(() => {
       }
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("scanOnce session totals ordering", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    discoverMock.mockReset();
+    parseFileMock.mockReset();
+    runSessionSummaryPassMock.mockResolvedValue({ updated: 0 });
+    vi.mocked(needsRawDataResync).mockReturnValue(false);
+    vi.mocked(needsClaimsRebuild).mockReturnValue(false);
+    vi.mocked(readFileWatermark).mockReturnValue({ byteOffset: 0 });
+    vi.mocked(readKnownScannerFiles).mockReturnValue([]);
+    vi.mocked(readSessionIdByScannerFile).mockReturnValue(undefined);
+  });
+
+  function scanSingleFile(parseResult: Record<string, unknown>) {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pano-loop-test-"));
+    const filePath = path.join(tempDir, "session.jsonl");
+    fs.writeFileSync(filePath, "fixture");
+    discoverMock.mockReturnValue([{ filePath }]);
+    parseFileMock.mockReturnValue({ newByteOffset: 7, ...parseResult });
+    scanOnce();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+
+  it("recomputes totals after events and messages are inserted", () => {
+    // Single-pass ingestion of a complete file: totals derive from
+    // tool_calls/scanner_events rows, so they must be computed after those
+    // inserts or the session keeps empty tool/event counts forever.
+    scanSingleFile({
+      meta: { sessionId: "session-1" },
+      turns: [{ id: "t1" }],
+      events: [{ id: "e1" }],
+      messages: [{ id: "m1" }],
+    });
+
+    expect(vi.mocked(updateSessionTotals)).toHaveBeenCalledWith("session-1");
+    const totalsOrder =
+      vi.mocked(updateSessionTotals).mock.invocationCallOrder[0] ?? 0;
+    const eventsOrder =
+      vi.mocked(insertScannerEvents).mock.invocationCallOrder[0] ?? Infinity;
+    const messagesOrder =
+      vi.mocked(insertMessages).mock.invocationCallOrder[0] ?? Infinity;
+    const turnsOrder =
+      vi.mocked(insertTurns).mock.invocationCallOrder[0] ?? Infinity;
+    expect(totalsOrder).toBeGreaterThan(eventsOrder);
+    expect(totalsOrder).toBeGreaterThan(messagesOrder);
+    expect(totalsOrder).toBeGreaterThan(turnsOrder);
+  });
+
+  it("recomputes totals even when a pass has events but no turns", () => {
+    scanSingleFile({
+      meta: { sessionId: "session-2" },
+      turns: [],
+      events: [{ id: "e1" }],
+      messages: [{ id: "m1" }],
+    });
+
+    expect(vi.mocked(updateSessionTotals)).toHaveBeenCalledWith("session-2");
+  });
+
+  it("skips totals when a pass writes nothing", () => {
+    scanSingleFile({
+      meta: { sessionId: "session-3" },
+      turns: [],
+      events: [],
+      messages: [],
+    });
+
+    expect(vi.mocked(updateSessionTotals)).not.toHaveBeenCalled();
+  });
+
+  it("recomputes fork totals after the fork's inserts", () => {
+    scanSingleFile({
+      meta: { sessionId: "session-4" },
+      turns: [{ id: "t1" }],
+      events: [],
+      messages: [],
+      forks: [
+        {
+          meta: { sessionId: "fork-1" },
+          turns: [],
+          events: [{ id: "fe1", ordinal: 0 }],
+          messages: [{ id: "fm1" }],
+        },
+      ],
+    });
+
+    expect(vi.mocked(updateSessionTotals)).toHaveBeenCalledWith("fork-1");
+    const forkTotalsOrder =
+      vi.mocked(updateSessionTotals).mock.invocationCallOrder[
+        vi.mocked(updateSessionTotals).mock.calls.length - 1
+      ] ?? 0;
+    const lastEventsOrder =
+      vi.mocked(insertScannerEvents).mock.invocationCallOrder.at(-1) ??
+      Infinity;
+    expect(forkTotalsOrder).toBeGreaterThan(lastEventsOrder);
   });
 });
