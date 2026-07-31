@@ -512,7 +512,6 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
 
           if (fileResult.turns.length > 0) {
             changedTurns = insertTurns(fileResult.turns, source);
-            updateSessionTotals(sessionId);
           }
 
           if (fileResult.events.length > 0) {
@@ -525,6 +524,19 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
           ) {
             insertMessages(fileResult.messages, fileResult.orphanedToolResults);
             updateSessionMessageCounts(sessionId);
+          }
+
+          // Totals must be recomputed AFTER every insert above: tool_counts and
+          // event_type_counts are derived from tool_calls/scanner_events, so
+          // running this before those inserts leaves a single-pass session
+          // (file complete before its first scan) with empty counts forever.
+          if (
+            fileResult.turns.length > 0 ||
+            fileResult.events.length > 0 ||
+            fileResult.messages.length > 0 ||
+            fileResult.orphanedToolResults?.size
+          ) {
+            updateSessionTotals(sessionId);
           }
         })();
         fileDbWriteMs += performance.now() - writeStartedAt;
@@ -551,7 +563,6 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
               upsertSession(forkMeta, filePath, source);
               if (fork.turns.length > 0) {
                 forkChangedTurns = insertTurns(fork.turns, source);
-                updateSessionTotals(forkSessionId);
               }
               if (fork.events.length > 0) {
                 insertScannerEvents(fork.events, source);
@@ -559,6 +570,15 @@ export function scanOnce(opts?: ScanOnceOptions): ScanOnceResult {
               if (fork.messages.length > 0 || fork.orphanedToolResults?.size) {
                 insertMessages(fork.messages, fork.orphanedToolResults);
                 updateSessionMessageCounts(forkSessionId);
+              }
+              // Totals after all inserts — see the main-session block above.
+              if (
+                fork.turns.length > 0 ||
+                fork.events.length > 0 ||
+                fork.messages.length > 0 ||
+                fork.orphanedToolResults?.size
+              ) {
+                updateSessionTotals(forkSessionId);
               }
               // No watermark — shared file, one watermark for the whole file
             })();
